@@ -1,8 +1,9 @@
 {
   "manifest_version": 2,
   "name": "Academic Lens",
-  "version": "1.1.9-alpha",
+  "version": "1.2.0-alpha",
   "description": "Local AI research assistant for Zotero powered by Qwen",
+  "homepage_url": "https://github.com/wprimett/academic-lens-zotero",
   "author": "Academic Lens Team",
   "icons": {
     "48": "content/icons/icon.png"

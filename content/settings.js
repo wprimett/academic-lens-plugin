@@ -62,11 +62,15 @@ var { Zotero } = (typeof ChromeUtils !== "undefined" && ChromeUtils.importESModu
     return ok || trimmed.length === 0;
   }
 
-  function populate() {
+  async function populate() {
     var a = al();
     if (!a) {
       status("s-save-status", "error", "Could not connect to Academic Lens service.");
       return;
+    }
+    var verEl = el("s-version");
+    if (verEl && a.addonVersion) {
+      verEl.textContent = "v" + a.addonVersion;
     }
     setVal("s-endpoint", a.endpoint || a.DEFAULT_ENDPOINT || "http://77.42.92.200:18181/");
     setVal("s-model", a.modelName || a.DEFAULT_MODEL || "Llama-3.2-3B-Instruct-Q4_K_M");
@@ -75,6 +79,32 @@ var { Zotero } = (typeof ChromeUtils !== "undefined" && ChromeUtils.importESModu
     setVal("s-tokens-num", tok);
     syncTokenDisplay(tok);
     validateEndpoint(val("s-endpoint"));
+
+    try {
+      if (typeof a.getIndexesDir === "function") {
+        var dirPath = await a.getIndexesDir();
+        if (dirPath) {
+          setVal("s-indexes-path", dirPath);
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function openIndexesLocation() {
+    var a = al();
+    if (!a || typeof a.openIndexesFolder !== "function") {
+      status("s-indexes-status", "error", "Could not access Academic Lens service.");
+      return;
+    }
+    try {
+      var dirPath = await a.openIndexesFolder();
+      if (dirPath) {
+        setVal("s-indexes-path", dirPath);
+      }
+      status("s-indexes-status", "success", "Opened indexes folder in system file manager.");
+    } catch (e) {
+      status("s-indexes-status", "error", "Could not open folder: " + e.message);
+    }
   }
 
   async function testEndpoint() {
@@ -97,7 +127,7 @@ var { Zotero } = (typeof ChromeUtils !== "undefined" && ChromeUtils.importESModu
     } catch (e) {
       status("s-endpoint-status", "error", "✗ Unreachable: " + e.message);
     } finally {
-      if (btn) { btn.textContent = "⚡ Test"; btn.disabled = false; }
+      if (btn) { btn.textContent = "Test Connection"; btn.disabled = false; }
     }
   }
 
@@ -270,6 +300,7 @@ var { Zotero } = (typeof ChromeUtils !== "undefined" && ChromeUtils.importESModu
 
     el("s-test-btn")?.addEventListener("click", testEndpoint);
     el("s-fetch-btn")?.addEventListener("click", fetchModels);
+    el("s-open-indexes-btn")?.addEventListener("click", openIndexesLocation);
     el("s-save-btn")?.addEventListener("click", save);
     el("s-reset-btn")?.addEventListener("click", reset);
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +8,8 @@ const repoRoot = dirname(fileURLToPath(import.meta.url));
 const xpiName = "academic-lens.xpi";
 const outputPath1 = join(repoRoot, xpiName);
 const outputPath2 = join(dirname(repoRoot), xpiName);
+const manifestPath = join(repoRoot, "manifest.json");
+const updateJsonPath = join(repoRoot, "update.json");
 
 // CRC-32 Table
 const crcTable = new Uint32Array(256);
@@ -48,10 +51,13 @@ async function collectFiles(dir) {
         const fullPath = join(dir, entry.name);
         const rel = relative(repoRoot, fullPath).replace(/\\/g, "/");
 
-        // Skip build outputs, git, node_modules, and markdown docs
+        // Skip build outputs, git, node_modules, docs, and update metadata not needed inside the XPI
         if (
             entry.name.startsWith(".") ||
             entry.name === "node_modules" ||
+            entry.name === "docs" ||
+            entry.name === "_config.yml" ||
+            entry.name === "update.json" ||
             entry.name.endsWith(".xpi") ||
             entry.name === "build.mjs" ||
             entry.name === "package.json" ||
@@ -68,6 +74,37 @@ async function collectFiles(dir) {
     }
 
     return files.sort();
+}
+
+async function syncUpdateManifest(xpiBuffer) {
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    const zoteroApp = manifest.applications?.zotero || {};
+    const addonId = zoteroApp.id || "academic-lens@ut.ee";
+    const version = manifest.version;
+    const sha256 = createHash("sha256").update(xpiBuffer).digest("hex");
+
+    const updateManifest = {
+        addons: {
+            [addonId]: {
+                updates: [
+                    {
+                        version,
+                        update_link: `https://github.com/wprimett/academic-lens-zotero/releases/download/${version}/${xpiName}`,
+                        update_hash: `sha256:${sha256}`,
+                        applications: {
+                            zotero: {
+                                strict_min_version: zoteroApp.strict_min_version || "6.999",
+                                strict_max_version: zoteroApp.strict_max_version || "10.0.*",
+                            },
+                        },
+                    },
+                ],
+            },
+        },
+    };
+
+    await writeFile(updateJsonPath, JSON.stringify(updateManifest, null, 2) + "\n", "utf8");
+    console.log(`  -> ${updateJsonPath} (version=${version}, sha256=${sha256})`);
 }
 
 async function packXpi() {
@@ -166,6 +203,7 @@ async function packXpi() {
     console.log(`\nSuccessfully built:`);
     console.log(`  -> ${outputPath1} (${finalBuffer.length} bytes)`);
     console.log(`  -> ${outputPath2} (${finalBuffer.length} bytes)`);
+    await syncUpdateManifest(finalBuffer);
 }
 
 packXpi().catch((err) => {

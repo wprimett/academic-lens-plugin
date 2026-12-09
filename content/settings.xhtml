@@ -24,18 +24,18 @@
     :root {
       --bg: #18181c;
       --surface: #1c1c22;
-      --surface2: #222229;
-      --border: #2e2e3a;
-      --border-strong: #3e3e4e;
-      --accent: #7c6cc4;
-      --accent-h: #8b7cd0;
-      --text: #dfdfe6;
-      --text-dim: #a0a0b0;
-      --text-hint: #767686;
+      --surface2: #24242b;
+      --border: #2c2c34;
+      --border-strong: #484854;
+      --accent: #3a3a44;
+      --accent-h: #4e4e5a;
+      --text: #ffffff;
+      --text-dim: #d4d4dc;
+      --text-hint: #8e8e9a;
       --success: #7bc09d;
       --error: #d48787;
       --warn: #d4b068;
-      --info: #8ab0d8;
+      --info: #d4d4dc;
     }
 
     #al-settings-container {
@@ -197,15 +197,15 @@
     }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
 
-    .btn-primary { background: var(--accent); color: #f4f3f8; }
-    .btn-primary:hover:not(:disabled) { background: var(--accent-h); color: #ffffff; }
+    .btn-primary { background: #3a3a44; color: #ffffff; border: 1px solid #52525e; }
+    .btn-primary:hover:not(:disabled) { background: #4e4e5a; color: #ffffff; }
 
     .btn-secondary {
-      background: #26262f;
-      color: var(--text-dim);
+      background: #32323a;
+      color: #ffffff;
       border: 1px solid var(--border-strong);
     }
-    .btn-secondary:hover:not(:disabled) { background: #2e2e39; color: var(--text); }
+    .btn-secondary:hover:not(:disabled) { background: #44444e; color: #ffffff; }
     .btn-sm { padding: 5px 10px; font-size: 11px; }
 
     .al-status {
@@ -244,9 +244,9 @@
     }
     .al-model-item:hover { border-color: var(--border-strong); background: var(--surface2); }
     .al-model-item.selected {
-      border-color: rgba(124, 108, 196, 0.45);
-      background: rgba(124, 108, 196, 0.12);
-      color: #d4ccf0;
+      border-color: #60606e;
+      background: #32323a;
+      color: #ffffff;
     }
     .al-model-dot {
       width: 7px; height: 7px;
@@ -254,7 +254,7 @@
       background: var(--border-strong);
       flex-shrink: 0;
     }
-    .al-model-item.selected .al-model-dot { background: var(--accent); }
+    .al-model-item.selected .al-model-dot { background: #ffffff; }
 
     hr { border: none; border-top: 1px solid var(--border); }
 
@@ -270,6 +270,9 @@
     .al-footer .al-status { flex: 1; text-align: right; justify-content: flex-end; }
 
     .al-about {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
       font-size: 11px;
       color: var(--text-hint);
       line-height: 1.6;
@@ -281,7 +284,7 @@
     <html:div class="al-titlebar">
       <html:img src="chrome://academic-lens/content/icons/icon.png" alt=""/>
       <html:h1>Academic Lens — Settings</html:h1>
-      <html:span class="al-version">v1.1.8</html:span>
+      <html:span class="al-version" id="s-version">v1.2.0-alpha</html:span>
     </html:div>
 
     <html:div class="al-content">
@@ -331,7 +334,7 @@
         <html:div class="al-section-title">Generation</html:div>
         <html:div class="al-row">
           <html:label class="al-label" for="s-tokens-range">
-            Max Tokens per Reply: <html:strong id="s-tokens-display" style="color:var(--accent);"></html:strong>
+            Max Tokens per Reply: <html:strong id="s-tokens-display" style="color:#ffffff;"></html:strong>
           </html:label>
           <html:div class="al-slider-row">
             <html:input type="range" id="s-tokens-range" min="100" max="8000" step="100"/>
@@ -342,11 +345,31 @@
         </html:div>
       </html:div>
 
+      <!-- ── FAISS Indexes ─────────────────────────────── -->
+      <html:div class="al-section">
+        <html:div class="al-section-title">FAISS Indexes</html:div>
+        <html:div class="al-row">
+          <html:label class="al-label" for="s-indexes-path">Indexes Folder Location</html:label>
+          <html:div class="al-input-row">
+            <html:input type="text" id="s-indexes-path" readonly="readonly" placeholder="Loading indexes folder path…"/>
+            <html:button id="s-open-indexes-btn" class="btn-secondary btn-sm">Open in Finder / File Explorer</html:button>
+          </html:div>
+          <html:div class="al-status" id="s-indexes-status"></html:div>
+          <html:p class="al-hint">
+            Saved FAISS index files (<html:code>*.bin</html:code> and <html:code>*.pkl</html:code>) are stored here and appear in the Saved Index dropdown next to the chat input.
+          </html:p>
+        </html:div>
+      </html:div>
+
       <html:hr/>
 
       <!-- ── About ─────────────────────────────────────── -->
       <html:div class="al-about">
-        <html:strong style="color:var(--text-dim);">Academic Lens</html:strong>
+        <html:p><html:strong style="color:var(--text-dim);">Academic Lens</html:strong></html:p>
+        <html:p>This tool processes documents you select on your device. You are responsible for ensuring that you have the necessary rights and permissions to upload, copy, index, text-mine, retain, summarise, quote, share, or otherwise process each document using this tool. Access to a document through a subscription, library, employer, or other service may be subject to terms that restrict automated processing or redistribution.</html:p>
+        <html:p>Do not use the tool to bypass technical protection measures, access controls, or licence restrictions.</html:p>
+        <html:p><html:b style="color:var(--text-dim);">External services (for internet communication only)</html:b></html:p>
+        <html:p>If you enable an external model or endpoint, selected prompts, documents, or derived data may be transmitted to that third party and governed by its terms and privacy notice. Do not enable external processing for confidential, personal, privileged, export-controlled, or otherwise restricted material unless you are authorized to do so.</html:p>
       </html:div>
 
     </html:div>

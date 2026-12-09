@@ -25,18 +25,26 @@ Zotero.AcademicLens = {
   DEFAULT_ENDPOINT: "http://127.0.0.1:8080/",
   DEFAULT_MODEL: "Llama-3.2-3B-Instruct-Q4_K_M",
   FALLBACK_MODEL: "Qwen3.5-4B-Q4_K_S",
+  DEFAULT_EMBED_MODEL: "jina-embeddings-v2-small-en-q5_k_m",
+  DEFAULT_CHUNK_SIZE: 256,
+  DEFAULT_CHUNK_OVERLAP: 50,
+  DEFAULT_FAISS_K: 6,
   DEFAULT_MAX_TOKENS: 800,
-  DEFAULT_MAX_CONTEXT_CHARS: 3200,
+  DEFAULT_MAX_CONTEXT_CHARS: 2000,
 
   endpoint: "http://127.0.0.1:8080/",
   modelName: "Llama-3.2-3B-Instruct-Q4_K_M",
+  embedModel: "jina-embeddings-v2-small-en-q5_k_m",
   maxTokens: 800,
   abstractOnly: false,
 
   // State
+  addonVersion: "1.2.0-alpha",
   rootURI: null,
   windows: new Map(),      // win → { isOpen: boolean, isMaximized: boolean }
   selectedDocuments: [],   // [{ id, title, authors, year, abstract, url, display, hasPdf, isExtracting, fullText, txtPath }]
+  savedIndexes: new Map(), // name → { name, binPath, chunksPath, dim, ntotal, paperCount, docsSummary, embedMode, embedModel, createdAt, texts, metas, vectors }
+  activeIndexName: "",     // selected FAISS index name for next prompt
   chatHistory: [],         // [{ role, content }]
   abortController: null,
   isGenerating: false,
@@ -44,6 +52,9 @@ Zotero.AcademicLens = {
   connectionEnabled: true,
   _prefObservers: [],
   _settingsWindow: null,
+  _indexProgressTimer: null,
+  _librarySearchCache: null,
+  _embedEndpointFailed: new Set(),
 
   /* ============================================================
      Lifecycle
@@ -51,12 +62,14 @@ Zotero.AcademicLens = {
 
   async onStartup({ id, version, rootURI }) {
     this.rootURI = rootURI;
+    if (version) this.addonVersion = version;
     this.loadSettings();
     this.registerGlobalStylesheet();
     this.registerPreferencesPane(id, rootURI);
     this.registerTabObserver();
     this.registerPrefObservers();
-    Zotero.debug("[AcademicLens] Addon started. Endpoint: " + this.endpoint);
+    await this.loadSavedIndexesFromDisk();
+    Zotero.debug("[AcademicLens] Addon started (v" + this.addonVersion + "). Endpoint: " + this.endpoint);
   },
 
   async onShutdown() {
@@ -75,11 +88,14 @@ Zotero.AcademicLens = {
       const ssService = Components.classes["@mozilla.org/content/style-sheet-service;1"]
         .getService(Components.interfaces.nsIStyleSheetService);
       const styleURI = Services.io.newURI("chrome://academic-lens/content/style.css");
-      if (!ssService.sheetRegistered(styleURI, Components.interfaces.nsIStyleSheetService.AUTHOR_SHEET)) {
-        ssService.loadAndRegisterSheet(styleURI, Components.interfaces.nsIStyleSheetService.AUTHOR_SHEET);
-        this.stylesheetRegistered = true;
-        Zotero.debug("[AcademicLens] Registered global stylesheet via nsIStyleSheetService");
+      if (ssService.sheetRegistered(styleURI, Components.interfaces.nsIStyleSheetService.AUTHOR_SHEET)) {
+        try {
+          ssService.unregisterSheet(styleURI, Components.interfaces.nsIStyleSheetService.AUTHOR_SHEET);
+        } catch (_) {}
       }
+      ssService.loadAndRegisterSheet(styleURI, Components.interfaces.nsIStyleSheetService.AUTHOR_SHEET);
+      this.stylesheetRegistered = true;
+      Zotero.debug("[AcademicLens] Registered global stylesheet via nsIStyleSheetService");
     } catch (err) {
       Zotero.debug("[AcademicLens] Failed to register global stylesheet: " + err);
     }
@@ -173,6 +189,9 @@ Zotero.AcademicLens = {
       win.document.getElementById("menu-academic-lens")?.remove();
       win.document.getElementById("menu-academic-lens-prefs")?.remove();
       win.document.getElementById("context-academic-lens-add")?.remove();
+      win.document.getElementById("context-academic-lens-index-items")?.remove();
+      win.document.getElementById("context-academic-lens-index-collection")?.remove();
+      win.document.getElementById("context-academic-lens-add-collection")?.remove();
       win.document.getElementById("academic-lens-pane-library")?.remove();
       win.document.getElementById("academic-lens-pane-reader")?.remove();
 
@@ -280,15 +299,7 @@ Zotero.AcademicLens = {
 
   addToolsMenuItem(win) {
     const toolsPopup = win.document.getElementById("menu_ToolsPopup");
-    if (!toolsPopup || win.document.getElementById("menu-academic-lens")) return;
-
-    const mi = win.document.createXULElement("menuitem");
-    mi.setAttribute("id", "menu-academic-lens");
-    mi.setAttribute("label", "Academic Lens");
-    mi.setAttribute("image", "chrome://academic-lens/content/icons/icon.png");
-    mi.setAttribute("class", "menuitem-iconic");
-    mi.addEventListener("command", () => this.toggleSidebar(win));
-    toolsPopup.appendChild(mi);
+    if (!toolsPopup || win.document.getElementById("menu-academic-lens-prefs")) return;
 
     const miPrefs = win.document.createXULElement("menuitem");
     miPrefs.setAttribute("id", "menu-academic-lens-prefs");
@@ -299,54 +310,253 @@ Zotero.AcademicLens = {
   },
 
   addContextMenuItems(win) {
+    // 1. Item Table right-click menu (#zotero-itemmenu)
     const itemMenu = win.document.getElementById("zotero-itemmenu");
-    if (!itemMenu || win.document.getElementById("context-academic-lens-add")) return;
-
-    const mi = win.document.createXULElement("menuitem");
-    mi.setAttribute("id", "context-academic-lens-add");
-    mi.setAttribute("label", "Ask Academic Lens About Selected Item(s)");
-    mi.setAttribute("image", "chrome://academic-lens/content/icons/icon.png");
-    mi.setAttribute("class", "menuitem-iconic");
-    mi.addEventListener("command", async () => {
-      const selected = win.ZoteroPane?.getSelectedItems();
-      if (selected && selected.length > 0) {
-        await this.addItems(selected, win);
-        this.toggleSidebar(win, true);
+    if (itemMenu) {
+      if (!win.document.getElementById("context-academic-lens-add")) {
+        const mi = win.document.createXULElement("menuitem");
+        mi.setAttribute("id", "context-academic-lens-add");
+        mi.setAttribute("label", "Ask Academic Lens About Selected Item(s)");
+        mi.addEventListener("command", async () => {
+          const selected = win.ZoteroPane?.getSelectedItems();
+          if (selected && selected.length > 0) {
+            await this.addItems(selected, win);
+            this.toggleSidebar(win, true);
+          }
+        });
+        itemMenu.appendChild(mi);
       }
+
+      if (!win.document.getElementById("context-academic-lens-index-items")) {
+        const miIdx = win.document.createXULElement("menuitem");
+        miIdx.setAttribute("id", "context-academic-lens-index-items");
+        miIdx.setAttribute("label", "Create Academic Lens FAISS Index from Selected Item(s)");
+        miIdx.addEventListener("command", async () => {
+          const selected = win.ZoteroPane?.getSelectedItems();
+          if (selected && selected.length > 0) {
+            this.toggleSidebar(win, true);
+            await this.addItems(selected, win);
+            const idxName = this.deriveIndexName(this.selectedDocuments);
+            await this.createNewFaissIndex(idxName, win, null);
+          }
+        });
+        itemMenu.appendChild(miIdx);
+      }
+    }
+
+    // 2. Collections & Sub-Collections right-click menu (#zotero-collectionmenu)
+    const collectionMenu = win.document.getElementById("zotero-collectionmenu");
+    if (collectionMenu) {
+      if (!win.document.getElementById("context-academic-lens-index-collection")) {
+        const miColIdx = win.document.createXULElement("menuitem");
+        miColIdx.setAttribute("id", "context-academic-lens-index-collection");
+        miColIdx.setAttribute("label", "Create Academic Lens FAISS Index from Collection");
+        miColIdx.addEventListener("command", async () => {
+          const cols = this.getSelectedCollectionsFromPane(win);
+          if (cols.length > 0) {
+            this.toggleSidebar(win, true);
+            await this.ingestCollectionsAndOpenIndexBuilder(cols, win);
+          }
+        });
+        collectionMenu.appendChild(miColIdx);
+      }
+
+      if (!win.document.getElementById("context-academic-lens-add-collection")) {
+        const miColAdd = win.document.createXULElement("menuitem");
+        miColAdd.setAttribute("id", "context-academic-lens-add-collection");
+        miColAdd.setAttribute("label", "Ask Academic Lens About Collection");
+        miColAdd.addEventListener("command", async () => {
+          const cols = this.getSelectedCollectionsFromPane(win);
+          if (cols.length > 0) {
+            this.toggleSidebar(win, true);
+            const items = await this.getItemsFromCollections(cols, true);
+            if (items.length > 0) {
+              await this.addItems(items, win);
+            }
+          }
+        });
+        collectionMenu.appendChild(miColAdd);
+      }
+    }
+  },
+
+  /**
+   * Reads selected Zotero.Collection objects from ZoteroPane / collectionsView
+   * (compatible across Zotero 7 collection tree APIs).
+   */
+  getSelectedCollectionsFromPane(win) {
+    const zp = win?.ZoteroPane;
+    if (!zp) return [];
+    try {
+      if (typeof zp.getSelectedCollections === "function") {
+        const cols = zp.getSelectedCollections();
+        if (Array.isArray(cols) && cols.length > 0) return cols.filter(Boolean);
+      }
+    } catch (_) {}
+    try {
+      if (zp.collectionsView && typeof zp.collectionsView.getSelectedCollections === "function") {
+        const cols = zp.collectionsView.getSelectedCollections();
+        if (Array.isArray(cols) && cols.length > 0) return cols.filter(Boolean);
+      }
+    } catch (_) {}
+    try {
+      if (typeof zp.getSelectedCollection === "function") {
+        const col = zp.getSelectedCollection();
+        if (col) return [col];
+      }
+    } catch (_) {}
+    try {
+      if (typeof zp.getCollectionTreeRow === "function") {
+        const row = zp.getCollectionTreeRow();
+        if (row && row.ref && (typeof row.isCollection !== "function" || row.isCollection())) {
+          return [row.ref];
+        }
+      }
+    } catch (_) {}
+    return [];
+  },
+
+  /**
+   * Recursively retrieves all regular items inside one or more Zotero collections
+   * and their nested sub-collections.
+   */
+  async getItemsFromCollections(collections, includeSubcollections = true) {
+    const itemIdsSet = new Set();
+    const directItems = [];
+    const visitedCols = new Set();
+
+    const collectFromCol = async (col) => {
+      if (!col || col.deleted) return;
+      const colId = col.id || col.key;
+      if (colId && visitedCols.has(colId)) return;
+      if (colId) visitedCols.add(colId);
+
+      try {
+        if (typeof col.getChildItems === "function") {
+          const rawChildren = col.getChildItems(true, false);
+          if (Array.isArray(rawChildren)) {
+            for (const entry of rawChildren) {
+              if (typeof entry === "number") {
+                itemIdsSet.add(entry);
+              } else if (entry && typeof entry === "object" && entry.id) {
+                directItems.push(entry);
+              }
+            }
+          }
+        }
+      } catch (_) {
+        try {
+          const objs = col.getChildItems(false, false);
+          if (Array.isArray(objs)) {
+            for (const obj of objs) {
+              if (obj && obj.id) directItems.push(obj);
+            }
+          }
+        } catch (_2) {}
+      }
+
+      if (includeSubcollections) {
+        try {
+          let subCols = [];
+          if (typeof col.getChildCollections === "function") {
+            subCols = col.getChildCollections(false, false) || [];
+          } else if (Zotero.Collections?.getByParent && col.id) {
+            subCols = Zotero.Collections.getByParent(col.id, false) || [];
+          }
+          for (const sub of subCols) {
+            const subObj = (typeof sub === "number" && Zotero.Collections?.get)
+              ? Zotero.Collections.get(sub)
+              : sub;
+            if (subObj) await collectFromCol(subObj);
+          }
+        } catch (_) {}
+      }
+    };
+
+    for (const c of (Array.isArray(collections) ? collections : [collections])) {
+      await collectFromCol(c);
+    }
+
+    let fetchedItems = [];
+    if (itemIdsSet.size > 0 && Zotero.Items?.getAsync) {
+      try {
+        fetchedItems = await Zotero.Items.getAsync(Array.from(itemIdsSet));
+      } catch (_) {}
+    }
+
+    const all = [...directItems, ...(Array.isArray(fetchedItems) ? fetchedItems : [fetchedItems])];
+    const seen = new Set();
+    return all.filter(it => {
+      if (!it || it.deleted || !it.id || seen.has(it.id)) return false;
+      seen.add(it.id);
+      return true;
     });
-    itemMenu.appendChild(mi);
+  },
+
+  async ingestCollectionsAndOpenIndexBuilder(collections, win) {
+    const colList = (Array.isArray(collections) ? collections : [collections]).filter(Boolean);
+    if (colList.length === 0) return;
+
+    const colNames = colList.map(c => c.name || "collection").filter(Boolean);
+    const preferredName = this.sanitizeIndexName(colNames.join("_") || "collection_index");
+
+    this.setIndexProgress(5, `Loading papers from "${colNames.join(", ")}"…`, "running");
+    const items = await this.getItemsFromCollections(colList, true);
+    if (!items || items.length === 0) {
+      this.setIndexProgress(100, `No papers found in "${colNames.join(", ")}".`, "error");
+      this.hideIndexProgress(4000);
+      return;
+    }
+
+    this.selectedDocuments = [];
+    this.setIndexProgress(10, `Extracting ${items.length} paper(s)…`, "running");
+    await this.addItems(items, win, (done, total) => {
+      const pct = 10 + Math.round((done / Math.max(1, total)) * 25);
+      this.setIndexProgress(pct, `Extracting PDFs (${done}/${total})…`, "running");
+    });
+    await this.createNewFaissIndex(preferredName, win, null);
+  },
+
+  openIndexBuilder(win = null, suggestedName = null) {
+    const name = suggestedName || this.deriveIndexName(this.selectedDocuments);
+    this.createNewFaissIndex(name, win, null);
   },
 
   /*
    * setupSidebar — the critical rendering fix
-   *
-   * Beaver pattern (ui.ts lines 68-84):
-   *   const mountPoint = doc.createXULElement("vbox");   ← XUL shell
-   *   const reactContainer = doc.createElement("div");   ← HTML namespace
-   *   mountPoint.appendChild(reactContainer);
-   *   // React then writes into reactContainer, which is in HTML namespace.
-   *
-   * We follow the same pattern: XUL <vbox> holds an HTML <div>, all the
-   * sidebar HTML goes into that div so Gecko parses it in the HTML namespace
-   * and applies normal flex box / block layout.
    */
   getMaximizeIcon(isMaximized = false) {
-    // return isMaximized ? "⤡ Restore" : "⤢ Maximise";
     return isMaximized ? "⤡" : "⤢";
+  },
+
+  getWelcomeMessageHTML() {
+    return `
+      <div class="al-message assistant">
+        <div class="al-msg-header">
+          <span>Academic Lens</span>
+        </div>
+        <div class="al-msg-content">Welcome to <b>Academic Lens</b>. Drag or select papers from your library to query specific sources, save them as a reusable <b>FAISS index</b>, or enter keywords below with no papers selected for fast library search (<b>1–3 matching papers</b>).</div>
+      </div>
+    `;
   },
 
   getSidebarHTML() {
     return `
-      <div class="al-header" style="display:flex;align-items:center;justify-content:space-between;padding:9px 14px;background:#1c1c22;border-bottom:1px solid #292932;flex-shrink:0;">
+      <div class="al-header" style="display:flex;align-items:center;justify-content:space-between;padding:9px 14px;background:#1c1c22;border-bottom:1px solid #2c2c34;flex-shrink:0;">
         <div class="al-title-area" style="display:flex;align-items:center;gap:8px;min-width:0;">
           <img class="al-logo" src="chrome://academic-lens/content/icons/icon.png" alt="Logo" />
-          <h3 class="al-title" style="margin:0;white-space:nowrap;">Academic Lens</h3>
+          <h3 class="al-title" style="margin:0;white-space:nowrap;color:#ffffff;">Academic Lens</h3>
         </div>
         <div class="al-header-actions" style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+          <span id="al-btn-restart" class="al-header-btn" role="button" tabindex="0" title="Restart Session — clear chat, selected sources, and active index" aria-label="Restart Session"
+            style="display:inline-flex;align-items:center;justify-content:center;gap:4px;height:24px;min-height:24px;padding:0 8px;background:#32323a;border:1px solid #484854;border-radius:5px;color:#ffffff;font-size:11px;font-weight:500;cursor:pointer;user-select:none;line-height:1;white-space:nowrap;flex-shrink:0;box-sizing:border-box;">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+            <span>Restart</span>
+          </span>
           <span id="al-btn-maximize" class="al-header-btn" role="button" tabindex="0" title="Maximise Panel" aria-label="Maximise Panel" aria-pressed="false"
-            style="display:inline-flex;align-items:center;justify-content:center;gap:4px;height:24px;min-height:24px;padding:0 8px;background:#26262f;border:1px solid #343440;border-radius:5px;color:#a0a0b0;font-size:11.5px;font-weight:500;cursor:pointer;user-select:none;line-height:1;white-space:nowrap;flex-shrink:0;box-sizing:border-box;">${this.getMaximizeIcon(false)}</span>
+            style="display:inline-flex;align-items:center;justify-content:center;gap:4px;height:24px;min-height:24px;padding:0 8px;background:#32323a;border:1px solid #484854;border-radius:5px;color:#ffffff;font-size:11.5px;font-weight:500;cursor:pointer;user-select:none;line-height:1;white-space:nowrap;flex-shrink:0;box-sizing:border-box;">${this.getMaximizeIcon(false)}</span>
           <span id="al-btn-close" class="al-header-btn" role="button" tabindex="0" title="Close Sidebar" aria-label="Close"
-            style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;min-width:24px;min-height:24px;padding:0;background:#26262f;border:1px solid #343440;border-radius:5px;color:#a0a0b0;font-size:12.5px;font-weight:500;cursor:pointer;user-select:none;line-height:1;flex-shrink:0;box-sizing:border-box;">✕</span>
+            style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;min-width:24px;min-height:24px;padding:0;background:#32323a;border:1px solid #484854;border-radius:5px;color:#ffffff;font-size:12.5px;font-weight:500;cursor:pointer;user-select:none;line-height:1;flex-shrink:0;box-sizing:border-box;">✕</span>
         </div>
       </div>
 
@@ -354,7 +564,6 @@ Zotero.AcademicLens = {
       <div class="al-config-bar" id="al-config-bar">
         <div class="al-config-header">
           <div class="al-config-title">
-            <span class="al-status-dot checking" id="al-cfg-status-dot" title="Checking status…"></span>
             <span>Endpoint</span>
             <span class="al-cfg-status-text checking" id="al-cfg-status-text">Checking…</span>
           </div>
@@ -390,45 +599,73 @@ Zotero.AcademicLens = {
         <div class="al-conn-warning" id="al-cfg-warning"></div>
       </div>
 
-      <div class="al-context-section">
-        <div class="al-context-header">
-          <span class="al-context-title">Selected Sources (<span id="al-doc-count">0</span>)</span>
+      <div class="al-context-section" style="padding:9px 14px;border-bottom:1px solid #2c2c34;background:#18181c;flex-shrink:0;display:flex;flex-direction:column;gap:7px;">
+        <div class="al-context-header" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="al-context-title" style="font-size:11px;font-weight:500;color:#ffffff;">Selected Sources (<span id="al-doc-count">0</span>)</span>
+            <span id="al-btn-create-index" role="button" tabindex="0"
+              style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:4px;font-size:10.5px;font-weight:500;cursor:pointer;user-select:none;white-space:nowrap;border:1px solid #52525e;background:#3a3a44;color:#ffffff;"
+              title="Build and save a FAISS index from selected papers or collection">+ Create New Index</span>
+          </div>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <span class="al-btn-dev-toggle ${this.abstractOnly ? "active" : ""}" id="al-btn-abstract-only"
               role="button" tabindex="0"
               aria-pressed="${this.abstractOnly ? "true" : "false"}"
-              style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:4px;font-size:10.5px;font-weight:500;cursor:pointer;user-select:none;white-space:nowrap;border:1px solid ${this.abstractOnly ? "rgba(196,154,69,0.35)" : "#343440"};background:${this.abstractOnly ? "rgba(196,154,69,0.12)" : "#26262f"};color:${this.abstractOnly ? "#d4b068" : "#a0a0b0"};"
+              style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:4px;font-size:10.5px;font-weight:500;cursor:pointer;user-select:none;white-space:nowrap;border:1px solid #484854;background:${this.abstractOnly ? "#44444e" : "#32323a"};color:#ffffff;"
               title="Developer toggle: when active, queries only use item abstracts and ignore extracted PDF text">${this.abstractOnly ? "Abstract-Only: ON" : "Mode: PDF + Abstract"}</span>
             <button class="al-btn al-btn-secondary al-btn-xs" id="al-btn-clear-sources" title="Clear all selected sources">Clear</button>
             <button class="al-btn al-btn-secondary al-btn-sm" id="al-btn-add-selected">+ Add Selected</button>
           </div>
         </div>
+
+        <div class="al-index-progress-wrap" id="al-index-progress-wrap" style="display:none;" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="al-index-progress-meta">
+            <span class="al-index-progress-label" id="al-index-progress-label">Building index…</span>
+            <span class="al-index-progress-pct" id="al-index-progress-pct">0%</span>
+          </div>
+          <div class="al-index-progress-track">
+            <div class="al-index-progress-fill" id="al-index-progress-fill" style="width:0%;"></div>
+          </div>
+        </div>
+
+        <div class="al-index-status" id="al-index-status-top" style="display:none;font-size:10.5px;line-height:1.35;color:#ffffff;padding:4px 8px;background:#24242b;border:1px solid #3a3a44;border-radius:4px;"></div>
+
         <div class="al-drop-zone" id="al-drop-zone">
-          Drag articles from library here (auto-detects PDF &amp; converts to .txt)
+          Drag papers, a Collection, or a Sub-Collection here (or right-click to build FAISS index)
         </div>
         <div class="al-doc-list" id="al-doc-list"></div>
       </div>
 
       <div class="al-messages-area" id="al-messages-area">
-        <div class="al-message assistant">
-          <div class="al-msg-header">
-            <span>Academic Lens</span>
-          </div>
-          <div class="al-msg-content">Welcome to <b>Academic Lens</b>. Drag or select papers from your library to query specific sources, or enter a keyword or question below with no papers selected to automatically find and analyze <b>2–5 matching papers</b> from your library.</div>
-        </div>
+        ${this.getWelcomeMessageHTML()}
       </div>
 
       <!-- ── Persistent Quick Prompts Toolbar ────────────────────── -->
-      <div class="al-quick-prompts" id="al-quick-prompts" style="display:flex;flex-direction:column;gap:5px;padding:7px 14px;background:#1c1c22;border-top:1px solid #292932;flex-shrink:0;">
+      <div class="al-quick-prompts" id="al-quick-prompts" style="display:flex;flex-direction:column;gap:5px;padding:7px 14px;background:#1c1c22;border-top:1px solid #2c2c34;flex-shrink:0;">
         <div class="al-quick-list" style="display:flex;flex-wrap:wrap;gap:6px;width:100%;">
-          <span class="al-quick-btn" role="button" tabindex="0" data-prompt="Summarize the key findings of these papers." style="display:inline-flex;align-items:center;background:#26262f;border:1px solid #343440;border-radius:5px;color:#a0a0b0;font-size:11px;padding:3px 9px;cursor:pointer;user-select:none;line-height:1.35;white-space:nowrap;">Summarize findings</span>
-          <span class="al-quick-btn" role="button" tabindex="0" data-prompt="Compare the methodologies used across these papers." style="display:inline-flex;align-items:center;background:#26262f;border:1px solid #343440;border-radius:5px;color:#a0a0b0;font-size:11px;padding:3px 9px;cursor:pointer;user-select:none;line-height:1.35;white-space:nowrap;">Compare methods</span>
-          <span class="al-quick-btn" role="button" tabindex="0" data-prompt="What are the main contributions of these papers?" style="display:inline-flex;align-items:center;background:#26262f;border:1px solid #343440;border-radius:5px;color:#a0a0b0;font-size:11px;padding:3px 9px;cursor:pointer;user-select:none;line-height:1.35;white-space:nowrap;">Key contributions</span>
+          <span class="al-quick-btn" role="button" tabindex="0" data-prompt="Summarize the key findings of these papers." style="display:inline-flex;align-items:center;background:#32323a;border:1px solid #484854;border-radius:5px;color:#ffffff;font-size:11px;padding:3px 9px;cursor:pointer;user-select:none;line-height:1.35;white-space:nowrap;">Summarize findings</span>
+          <span class="al-quick-btn" role="button" tabindex="0" data-prompt="Compare the methodologies used across these papers." style="display:inline-flex;align-items:center;background:#32323a;border:1px solid #484854;border-radius:5px;color:#ffffff;font-size:11px;padding:3px 9px;cursor:pointer;user-select:none;line-height:1.35;white-space:nowrap;">Compare methods</span>
+          <span class="al-quick-btn" role="button" tabindex="0" data-prompt="What are the main contributions of these papers?" style="display:inline-flex;align-items:center;background:#32323a;border:1px solid #484854;border-radius:5px;color:#ffffff;font-size:11px;padding:3px 9px;cursor:pointer;user-select:none;line-height:1.35;white-space:nowrap;">Key contributions</span>
         </div>
       </div>
 
       <div class="al-composer-area">
-        <textarea class="al-textarea" id="al-input-query" placeholder="Ask about selected papers, or enter keywords / a question to search for 2–5 papers… (Enter to send)" rows="2"></textarea>
+        <!-- ── Text Input + Saved Index Selector Row ─────────────── -->
+        <div class="al-composer-input-row" id="al-composer-input-row" style="display:flex;align-items:stretch;gap:8px;width:100%;box-sizing:border-box;">
+          <textarea class="al-textarea" id="al-input-query" placeholder="Ask about selected papers, or enter keywords for fast library search… (Enter to send)" rows="2"></textarea>
+          <div class="al-index-picker" id="al-index-picker" style="display:flex;flex-direction:column;justify-content:space-between;gap:4px;width:124px;flex-shrink:0;padding:5px 7px;background:#222229;border:1px solid #3a3a44;border-radius:5px;box-sizing:border-box;">
+            <div class="al-index-picker-header" style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
+              <span class="al-index-picker-label" style="font-size:10px;font-weight:500;color:#c6c6d2;white-space:nowrap;">Saved Index</span>
+              <span class="al-index-state-pill inactive" id="al-index-state-pill" title="No saved index active">Off</span>
+            </div>
+            <select class="al-index-select" id="al-select-index"
+              style="display:block;width:100%;min-width:0;min-height:26px;height:26px;background:#32323a;border:1px solid #484854;color:#ffffff;padding:2px 6px;border-radius:4px;font-size:11px;font-family:inherit;box-sizing:border-box;cursor:pointer;"
+              title="Select a saved FAISS index to activate or reactivate for queries">
+              <option value="">None (Auto)</option>
+            </select>
+          </div>
+        </div>
+        <div class="al-index-status" id="al-index-status" style="display:none;font-size:10.5px;line-height:1.35;color:#ffffff;"></div>
         <div class="al-composer-actions">
           <div class="al-action-group">
             <button class="al-btn al-btn-secondary" id="al-btn-clear-chat">Clear</button>
@@ -436,6 +673,9 @@ Zotero.AcademicLens = {
           <div class="al-action-group">
             <button id="send-btn" title="Send question (Enter)">Send</button>
           </div>
+        </div>
+        <div class="al-disclaimer" style="font-size:10px;line-height:1.4;color:#8e8e9a;margin-top:2px;">
+          Outputs may be incomplete, inaccurate, or reproduce material from your sources. Verify outputs against the cited source before relying on or sharing them. Citations do not grant permission to reuse copyrighted material. You remain responsible for complying with copyright, database-right, confidentiality, privacy, contractual, and professional obligations.
         </div>
       </div>
     `;
@@ -506,6 +746,7 @@ Zotero.AcademicLens = {
     }
 
     this.renderDocumentChips(win);
+    this.loadSavedIndexesFromDisk().then(() => this.renderIndexDropdowns());
   },
 
   /* ============================================================
@@ -513,9 +754,18 @@ Zotero.AcademicLens = {
   ============================================================ */
 
   bindEvents(win, root) {
-    // Header maximise & close
+    // Header restart, maximise & close
+    const restartBtn = root.querySelector("#al-btn-restart");
     const maxBtn = root.querySelector("#al-btn-maximize");
     const closeBtn = root.querySelector("#al-btn-close");
+
+    restartBtn?.addEventListener("click", () => this.restartSession(win));
+    restartBtn?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        this.restartSession(win);
+      }
+    });
 
     maxBtn?.addEventListener("click", () => this.toggleMaximize(win));
     maxBtn?.addEventListener("keydown", (e) => {
@@ -551,6 +801,7 @@ Zotero.AcademicLens = {
       const val = modelInput.value.trim();
       if (val) {
         this.modelName = val;
+        this._embedEndpointFailed.clear();
         this.saveSettings();
         if (this.connectionEnabled) {
           this.testEndpoint(root);
@@ -563,6 +814,7 @@ Zotero.AcademicLens = {
       if (selected && modelInput) {
         modelInput.value = selected;
         this.modelName = selected;
+        this._embedEndpointFailed.clear();
         this.saveSettings();
         if (this.connectionEnabled) {
           this.testEndpoint(root);
@@ -577,6 +829,7 @@ Zotero.AcademicLens = {
         const val = epInput.value.trim();
         if (val) {
           this.endpoint = val;
+          this._embedEndpointFailed.clear();
           this.saveSettings();
           if (this.connectionEnabled) {
             this.testEndpoint(root);
@@ -590,6 +843,7 @@ Zotero.AcademicLens = {
       if (this.connectionEnabled) {
         toggleConnBtn.textContent = "Disconnect";
         toggleConnBtn.className = "al-btn-toggle-conn disconnect";
+        this._embedEndpointFailed.clear();
         this.testEndpoint(root);
       } else {
         toggleConnBtn.textContent = "Reconnect";
@@ -600,6 +854,7 @@ Zotero.AcademicLens = {
 
     root.querySelector("#al-btn-cfg-test")?.addEventListener("click", () => {
       this.connectionEnabled = true;
+      this._embedEndpointFailed.clear();
       if (toggleConnBtn) {
         toggleConnBtn.textContent = "Disconnect";
         toggleConnBtn.className = "al-btn-toggle-conn disconnect";
@@ -646,6 +901,55 @@ Zotero.AcademicLens = {
         }
       } catch (err) {
         Zotero.debug("[AcademicLens] Error adding selected items: " + err);
+      }
+    });
+
+    // FAISS Index selection & creation (select to activate or reactivate any saved index)
+    const indexSelect    = root.querySelector("#al-select-index");
+    const createIndexBtn = root.querySelector("#al-btn-create-index");
+
+    indexSelect?.addEventListener("focus", async () => {
+      try {
+        const prevKeys = Array.from(this.savedIndexes.keys()).sort().join("|");
+        await this.loadSavedIndexesFromDisk();
+        const nextKeys = Array.from(this.savedIndexes.keys()).sort().join("|");
+        if (prevKeys !== nextKeys) {
+          this.renderIndexDropdowns();
+        }
+      } catch (_) {}
+    });
+
+    indexSelect?.addEventListener("change", async () => {
+      await this.activateSavedIndex(indexSelect.value || "", win, root);
+    });
+
+    const handleCreateIndex = async () => {
+      try {
+        // If no sources are pinned yet, automatically ingest any items or collection highlighted in Zotero
+        if (this.selectedDocuments.length === 0) {
+          const selected = win.ZoteroPane?.getSelectedItems();
+          if (selected && selected.length > 0) {
+            await this.addItems(selected, win);
+          } else {
+            const cols = this.getSelectedCollectionsFromPane(win);
+            if (cols && cols.length > 0) {
+              await this.ingestCollectionsAndOpenIndexBuilder(cols, win);
+              return;
+            }
+          }
+        }
+        const idxName = this.deriveIndexName(this.selectedDocuments);
+        await this.createNewFaissIndex(idxName, win, root);
+      } catch (err) {
+        Zotero.debug("[AcademicLens] Error creating FAISS index: " + err);
+      }
+    };
+
+    createIndexBtn?.addEventListener("click", handleCreateIndex);
+    createIndexBtn?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        handleCreateIndex();
       }
     });
 
@@ -716,24 +1020,19 @@ Zotero.AcademicLens = {
 
   /*
    * bindDragDrop — capturing drag listeners on the whole sidebar pane.
-   *
-   * Beaver's DragDropWrapper (react/components/input/DragDropWrapper.tsx)
-   * attaches onDragEnter / onDragOver / onDragLeave / onDrop to the outer
-   * wrapper div. In plain JS we do the same thing with useCapture=true so
-   * the sidebar intercepts events before any child can swallow them.
-   *
-   * Critical: e.preventDefault() in dragover is what tells Gecko the drop
-   * target accepts the drag (otherwise dropEffect stays "none" and no drop
-   * event fires at all).
+   * Supports dragging both individual Zotero items ("zotero/item") and
+   * Zotero Collections or Sub-Collections ("zotero/collection").
    */
   bindDragDrop(win, mountVBox, htmlRoot) {
     const dropZone = htmlRoot.querySelector("#al-drop-zone");
     let dragCount = 0;   // track enter/leave pairs to handle child-element crossings
 
-    const isZoteroItemDrag = (dt) => dt.types.includes("zotero/item");
+    const isZoteroDrag = (dt) => Boolean(
+      dt && dt.types && (dt.types.includes("zotero/item") || dt.types.includes("zotero/collection"))
+    );
 
     const onDragEnter = (e) => {
-      if (!isZoteroItemDrag(e.dataTransfer)) return;
+      if (!isZoteroDrag(e.dataTransfer)) return;
       e.preventDefault();
       e.stopPropagation();
       dragCount++;
@@ -741,7 +1040,7 @@ Zotero.AcademicLens = {
     };
 
     const onDragOver = (e) => {
-      if (!isZoteroItemDrag(e.dataTransfer)) return;
+      if (!isZoteroDrag(e.dataTransfer)) return;
       e.preventDefault();
       e.stopPropagation();
       e.dataTransfer.dropEffect = "copy";
@@ -751,7 +1050,7 @@ Zotero.AcademicLens = {
     };
 
     const onDragLeave = (e) => {
-      if (!isZoteroItemDrag(e.dataTransfer)) return;
+      if (!isZoteroDrag(e.dataTransfer)) return;
       e.preventDefault();
       e.stopPropagation();
       dragCount--;
@@ -762,13 +1061,42 @@ Zotero.AcademicLens = {
     };
 
     const onDrop = async (e) => {
-      if (!isZoteroItemDrag(e.dataTransfer)) return;
+      if (!isZoteroDrag(e.dataTransfer)) return;
       e.preventDefault();
       e.stopPropagation();
       dragCount = 0;
       if (dropZone) dropZone.classList.remove("drag-active");
 
-      // Parse comma-separated item IDs from the drag data
+      // 1. Check if a Zotero Collection or Sub-Collection was dropped
+      if (e.dataTransfer.types.includes("zotero/collection")) {
+        try {
+          const rawColIDs = e.dataTransfer.getData("zotero/collection");
+          const collections = [];
+          if (rawColIDs) {
+            const colIds = rawColIDs.split(",")
+              .map(s => parseInt(s.trim(), 10))
+              .filter(n => !isNaN(n));
+            for (const cid of colIds) {
+              let col = Zotero.Collections?.get?.(cid);
+              if (!col && Zotero.Collections?.getAsync) {
+                col = await Zotero.Collections.getAsync(cid);
+              }
+              if (col && !col.deleted) collections.push(col);
+            }
+          }
+          if (collections.length === 0) {
+            collections.push(...this.getSelectedCollectionsFromPane(win));
+          }
+          if (collections.length > 0) {
+            await this.ingestCollectionsAndOpenIndexBuilder(collections, win);
+            return;
+          }
+        } catch (colErr) {
+          Zotero.debug("[AcademicLens] Collection drop error: " + colErr);
+        }
+      }
+
+      // 2. Otherwise parse comma-separated item IDs from the drag data
       const rawIDs = e.dataTransfer.getData("zotero/item");
       if (rawIDs) {
         const ids = rawIDs.split(",")
@@ -780,7 +1108,7 @@ Zotero.AcademicLens = {
         }
       }
 
-      // Fallback: use whatever is currently selected in the library pane
+      // 3. Fallback: use whatever is currently selected in the library pane
       try {
         const selected = win.ZoteroPane?.getSelectedItems();
         if (selected && selected.length > 0) {
@@ -959,9 +1287,9 @@ Zotero.AcademicLens = {
           maxBtn.setAttribute("aria-label", "Restore Panel Size");
           maxBtn.setAttribute("aria-pressed", "true");
           maxBtn.classList.add("active");
-          maxBtn.style.background = "rgba(124, 108, 196, 0.18)";
-          maxBtn.style.borderColor = "rgba(124, 108, 196, 0.45)";
-          maxBtn.style.color = "#e4dff7";
+          maxBtn.style.background = "#484854";
+          maxBtn.style.borderColor = "#70707e";
+          maxBtn.style.color = "#ffffff";
         }
 
         // If an ancestor has `contain` or `transform` that traps fixed positioning,
@@ -1001,12 +1329,84 @@ Zotero.AcademicLens = {
           maxBtn.setAttribute("aria-label", "Maximise Panel");
           maxBtn.setAttribute("aria-pressed", "false");
           maxBtn.classList.remove("active");
-          maxBtn.style.background = "#26262f";
-          maxBtn.style.borderColor = "#343440";
-          maxBtn.style.color = "#a0a0b0";
+          maxBtn.style.background = "#32323a";
+          maxBtn.style.borderColor = "#484854";
+          maxBtn.style.color = "#ffffff";
         }
       }
     });
+  },
+
+  /* ============================================================
+     Restart Session (Clear chat, sources & active/last index)
+  ============================================================ */
+
+  restartSession(win = null) {
+    // 1. Stop any active response stream
+    if (this.isGenerating || this.abortController) {
+      this.abortGeneration(win);
+    }
+
+    // 2. Clear conversation history, selected sources, and cached library search
+    this.chatHistory = [];
+    this.selectedDocuments = [];
+    this._librarySearchCache = null;
+
+    // 3. Clear / deactivate the active (last trained) index from the current session
+    //    (saved indexes remain on disk and can be reactivated anytime via the dropdown)
+    const prevIndex = this.activeIndexName;
+    if (prevIndex) {
+      const entry = this.savedIndexes.get(prevIndex);
+      if (entry && entry.binPath) {
+        // Release in-memory float buffer so reactivation cleanly reloads from disk
+        entry.vectors = null;
+      }
+    }
+    this.activeIndexName = "";
+    this.saveSettings();
+
+    // 4. Reset UI across all open windows and both library/reader panes
+    this.hideIndexProgress(0);
+    const winsToReset = [];
+    if (win && !win.closed && win.document) winsToReset.push(win);
+    if (this.windows) {
+      for (const [w] of this.windows) {
+        if (w && !w.closed && w.document && !winsToReset.includes(w)) {
+          winsToReset.push(w);
+        }
+      }
+    }
+
+    winsToReset.forEach(w => {
+      const roots = w.document.querySelectorAll(".al-html-root");
+      roots.forEach(root => {
+        const msgArea = root.querySelector("#al-messages-area");
+        if (msgArea) {
+          msgArea.innerHTML = this.getWelcomeMessageHTML();
+          msgArea.scrollTop = 0;
+        }
+        const textarea = root.querySelector("#al-input-query");
+        if (textarea) textarea.value = "";
+      });
+    });
+
+    this.renderDocumentChips(win);
+    const note = prevIndex
+      ? `Session restarted — chat, sources, and active index "${prevIndex}" cleared.`
+      : "Session restarted — chat and sources cleared.";
+    this.renderIndexDropdowns(note, "info");
+
+    // Auto-clear the transient restart notice after 3.5 s
+    const hostWin = win || winsToReset[0];
+    if (hostWin && hostWin.setTimeout) {
+      hostWin.setTimeout(() => {
+        if (!this.activeIndexName) {
+          this.setIndexStatus(null, "", "");
+        }
+      }, 3500);
+    }
+
+    Zotero.debug("[AcademicLens] Session restarted from scratch.");
   },
 
   /* Re-apply sidebar visibility when the user switches between library and reader tabs */
@@ -1087,7 +1487,7 @@ Zotero.AcademicLens = {
     }
   },
 
-  async buildDocEntryFromItem(rawItem, win) {
+  async buildDocEntryFromItem(rawItem, win, options = {}) {
     if (!rawItem) return null;
 
     let item = rawItem;
@@ -1134,18 +1534,22 @@ Zotero.AcademicLens = {
       url,
       display,
       hasPdf: false,
-      isExtracting: true,
+      isExtracting: !options.skipExtraction,
       fullText: "",
       txtPath: null,
       _extractPromise: null,
     };
 
-    const p = this.extractItemPdfToTxt(item, directAttachment, docEntry, win);
-    docEntry._extractPromise = p;
+    if (!options.skipExtraction) {
+      const p = this.extractItemPdfToTxt(item, directAttachment, docEntry, win, {
+        cacheOnly: Boolean(options.cacheOnly),
+      });
+      docEntry._extractPromise = p;
+    }
     return docEntry;
   },
 
-  async addItems(items, win) {
+  async addItems(items, win, onExtractProgress = null) {
     const list = Array.isArray(items) ? items : [items];
     const extractionTasks = [];
 
@@ -1163,285 +1567,160 @@ Zotero.AcademicLens = {
 
     this.renderDocumentChips(win);
     if (extractionTasks.length > 0) {
-      await Promise.allSettled(extractionTasks);
+      if (typeof onExtractProgress === "function") {
+        let done = 0;
+        const total = extractionTasks.length;
+        await Promise.allSettled(
+          extractionTasks.map(p =>
+            Promise.resolve(p).finally(() => {
+              done++;
+              try { onExtractProgress(done, total); } catch (_) {}
+            })
+          )
+        );
+      } else {
+        await Promise.allSettled(extractionTasks);
+      }
       this.renderDocumentChips(win);
     }
   },
 
   /**
-   * Searches the user's Zotero library for 2–5 papers matching the prompt's
-   * keywords or research question when no PDFs/sources are manually selected.
+   * Builds (or reuses a 60s TTL) lightweight in-memory metadata index for fast
+   * keyword search without running repeated Zotero full-text SQLite scans.
    */
-  async searchLibraryPapers(query, win, minResults = 2, maxResults = 5) {
+  async getFastLibrarySearchEntries(libraryID) {
+    const now = Date.now();
+    if (
+      this._librarySearchCache &&
+      this._librarySearchCache.libraryID === libraryID &&
+      (now - this._librarySearchCache.timestamp) < 60000
+    ) {
+      return this._librarySearchCache.entries;
+    }
+
+    const entries = [];
+    try {
+      const allLibraryItems = await Zotero.Items.getAll(libraryID, false, false);
+      if (Array.isArray(allLibraryItems)) {
+        for (const it of allLibraryItems) {
+          if (!it || it.deleted || !it.isRegularItem || !it.isRegularItem()) continue;
+          const title = String(it.getField("title") || "").toLowerCase();
+          const abstract = String(it.getField("abstractNote") || "").toLowerCase();
+          const creators = (it.getCreators ? (it.getCreators() || []) : [])
+            .map(c => `${c.lastName || ""} ${c.name || ""}`)
+            .join(" ")
+            .toLowerCase();
+          const tags = (it.getTags ? (it.getTags() || []) : [])
+            .map(t => (typeof t === "string" ? t : (t.tag || "")))
+            .join(" ")
+            .toLowerCase();
+          entries.push({ id: it.id, title, abstract, creators, tags });
+        }
+      }
+    } catch (err) {
+      Zotero.debug("[AcademicLens] Fast library cache load warning: " + err);
+    }
+
+    this._librarySearchCache = { libraryID, timestamp: now, entries };
+    return entries;
+  },
+
+  /**
+   * Lightweight, fast keyword search across the active Zotero library.
+   * Matches up to 4 keywords directly against cached title/tags/authors/abstract
+   * and returns 1–3 top papers without blocking on heavy PDF.js extraction.
+   */
+  async searchLibraryPapers(query, win, minResults = 1, maxResults = 3) {
     if (!query || !String(query).trim()) return [];
 
     const stopWords = new Set([
       "the", "and", "for", "that", "this", "with", "from", "what", "are", "how",
-      "which", "where", "when", "who", "whom", "whose", "why", "does", "did", "can",
-      "could", "would", "should", "will", "was", "were", "been", "being", "have",
-      "has", "had", "into", "onto", "upon", "within", "without", "between", "among",
-      "through", "during", "before", "after", "above", "below", "under", "over",
-      "these", "those", "their", "they", "them", "there", "here", "some", "such",
-      "only", "more", "most", "other", "than", "very", "just", "also", "about",
+      "which", "where", "when", "who", "why", "does", "did", "can", "could",
+      "would", "should", "will", "was", "were", "been", "have", "has", "had",
+      "into", "between", "about", "these", "those", "their", "they", "them",
       "paper", "papers", "article", "articles", "study", "studies", "research",
-      "find", "search", "show", "list", "give", "tell", "explain", "summarize",
-      "compare", "contrast", "discuss", "describe", "identify", "relate", "related",
-      "relating", "using", "used", "use", "based", "question", "questions", "key",
-      "main", "findings", "finding", "contributions", "contribution"
+      "find", "search", "show", "list", "explain", "summarize", "compare",
+      "discuss", "describe", "using", "used", "based", "main", "key", "findings"
     ]);
 
-    const rawClean = String(query)
+    const tokens = String(query)
       .toLowerCase()
       .replace(/[^\p{L}\p{N}\s-]/gu, " ")
-      .replace(/\s+/g, " ")
-      .trim();
+      .split(/\s+/)
+      .filter(w => w.length >= 2);
 
-    // Extract meaningful search terms
-    let allTokens = rawClean.split(" ").filter(w => w.length >= 2);
-    let keywords = allTokens.filter(w => !stopWords.has(w) && (w.length >= 3 || /^(ai|ml|vr|ar|xr|3d|2d|ui|ux|llm|rag|nlp|hci|iot|gpu|cpu)$/.test(w)));
-    if (keywords.length === 0) {
-      keywords = allTokens.filter(w => w.length >= 2);
-    }
-    // Deduplicate keywords while preserving order
-    keywords = Array.from(new Set(keywords));
-
-    const stemWord = (w) => {
-      if (!w || w.length < 5) return w;
-      return w
-        .replace(/(?:ing|tion|sion|ment|ness|able|ible|ive|ous|ies|es|ed|s)$/i, (m) => (m === "ies" ? "y" : ""))
-        .trim() || w;
-    };
-
-    const keywordEntries = keywords.map(kw => ({
-      kw,
-      stem: stemWord(kw),
-      wordRegex: new RegExp(`\\b${kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i")
-    }));
-
-    const normalizedPhrase = keywords.slice(0, 5).join(" ");
+    let keywords = tokens.filter(
+      w => !stopWords.has(w) && (w.length >= 3 || /^(ai|ml|vr|ar|xr|3d|2d|ui|ux|llm|rag|nlp|hci|iot)$/.test(w))
+    );
+    if (keywords.length === 0) keywords = tokens;
+    // Keep top 4 unique most specific (longest) keywords for fastest scan
+    keywords = Array.from(new Set(keywords))
+      .sort((a, b) => b.length - a.length)
+      .slice(0, 4);
+    if (keywords.length === 0) return [];
 
     let libraryID = 1;
     try {
       libraryID = win?.ZoteroPane?.getSelectedLibraryID?.() || Zotero.Libraries?.userLibraryID || 1;
     } catch (_) {}
 
-    // 1. Query Zotero's built-in quicksearch-everything (which includes indexed PDF full-text)
-    const fulltextHitsByItem = new Map(); // itemID -> Set<kw>
-    const candidateItemMap   = new Map(); // itemID -> Zotero.Item
+    const entries = await this.getFastLibrarySearchEntries(libraryID);
+    if (entries.length === 0) return [];
 
-    const resolveRegularParent = async (rawItem) => {
-      if (!rawItem) return null;
-      try {
-        if (rawItem.deleted) return null;
-        if (rawItem.isRegularItem && rawItem.isRegularItem()) return rawItem;
-        if (rawItem.isAttachment && rawItem.isAttachment() && rawItem.parentItemID) {
-          const parent = await Zotero.Items.getAsync(rawItem.parentItemID);
-          if (parent && !parent.deleted && parent.isRegularItem && parent.isRegularItem()) {
-            return parent;
-          }
-        }
-      } catch (_) {}
-      return null;
-    };
-
-    try {
-      if (typeof Zotero.Search === "function") {
-        for (const { kw } of keywordEntries.slice(0, 8)) {
-          try {
-            const s = new Zotero.Search();
-            s.libraryID = libraryID;
-            s.addCondition("quicksearch-everything", "contains", kw);
-            const hitIds = await s.search();
-            if (hitIds && hitIds.length > 0) {
-              const items = await Zotero.Items.getAsync(hitIds.slice(0, 150));
-              for (const raw of (Array.isArray(items) ? items : [items])) {
-                const reg = await resolveRegularParent(raw);
-                if (reg) {
-                  candidateItemMap.set(reg.id, reg);
-                  if (!fulltextHitsByItem.has(reg.id)) {
-                    fulltextHitsByItem.set(reg.id, new Set());
-                  }
-                  fulltextHitsByItem.get(reg.id).add(kw);
-                }
-              }
-            }
-          } catch (_) {}
-        }
-      }
-    } catch (searchErr) {
-      Zotero.debug("[AcademicLens] Zotero.Search warning: " + searchErr);
-    }
-
-    // 2. Also load regular items from the active library so stem/partial matches are scored
-    try {
-      const allLibraryItems = await Zotero.Items.getAll(libraryID, false, false);
-      if (Array.isArray(allLibraryItems)) {
-        for (const it of allLibraryItems) {
-          if (it && !it.deleted && it.isRegularItem && it.isRegularItem()) {
-            candidateItemMap.set(it.id, it);
-          }
-        }
-      }
-    } catch (allErr) {
-      Zotero.debug("[AcademicLens] Zotero.Items.getAll warning: " + allErr);
-    }
-
-    const candidates = Array.from(candidateItemMap.values());
-    if (candidates.length === 0) return [];
-
-    // 3. Score each candidate paper against the query
+    // Simple fast substring scoring (no SQLite full-text scans, no regexes, no stemming)
     const scored = [];
-    for (const item of candidates) {
-      try {
-        const title    = String(item.getField("title") || "");
-        const abstract = String(item.getField("abstractNote") || "");
-        const pub      = String(item.getField("publicationTitle") || item.getField("proceedingsTitle") || "");
-        const date     = String(item.getField("date") || item.getField("year") || "");
-        const creators = (item.getCreators ? (item.getCreators() || []) : [])
-          .map(c => `${c.firstName || ""} ${c.lastName || ""} ${c.name || ""}`)
-          .join(" ");
-        const tags     = (item.getTags ? (item.getTags() || []) : [])
-          .map(t => (typeof t === "string" ? t : (t.tag || "")))
-          .join(" ");
-
-        const titleLower    = title.toLowerCase();
-        const abstractLower = abstract.toLowerCase();
-        const tagsLower     = tags.toLowerCase();
-        const creatorsLower = creators.toLowerCase();
-        const pubLower      = pub.toLowerCase();
-        const dateLower     = date.toLowerCase();
-        const ftKwSet       = fulltextHitsByItem.get(item.id) || new Set();
-
-        let score = 0;
-        let matchedKeywordsCount = 0;
-
-        // Multi-word phrase boost
-        if (normalizedPhrase.length >= 4 && keywordEntries.length >= 2) {
-          if (titleLower.includes(normalizedPhrase))    score += 18;
-          if (tagsLower.includes(normalizedPhrase))     score += 14;
-          if (abstractLower.includes(normalizedPhrase)) score += 10;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      let score = 0;
+      let hits = 0;
+      for (let k = 0; k < keywords.length; k++) {
+        const kw = keywords[k];
+        let kwScore = 0;
+        if (e.title.includes(kw)) kwScore += 4;
+        if (e.tags.includes(kw) || e.creators.includes(kw)) kwScore += 2;
+        if (e.abstract.includes(kw)) kwScore += 1;
+        if (kwScore > 0) {
+          score += kwScore;
+          hits++;
         }
-
-        for (const { kw, stem, wordRegex } of keywordEntries) {
-          let kwScore = 0;
-
-          // Title match
-          if (wordRegex.test(titleLower)) {
-            kwScore += 9;
-          } else if (titleLower.includes(kw)) {
-            kwScore += 7;
-          } else if (stem.length >= 4 && titleLower.includes(stem)) {
-            kwScore += 5;
-          }
-
-          // Tags / keywords match
-          if (tagsLower.includes(kw)) {
-            kwScore += 7;
-          } else if (stem.length >= 4 && tagsLower.includes(stem)) {
-            kwScore += 4.5;
-          }
-
-          // Author / Year match
-          if (creatorsLower.includes(kw) || dateLower.includes(kw)) {
-            kwScore += 6;
-          }
-
-          // Abstract match
-          if (abstractLower.includes(kw)) {
-            let hits = 0;
-            let pos = abstractLower.indexOf(kw);
-            while (pos !== -1 && hits < 4) {
-              hits++;
-              pos = abstractLower.indexOf(kw, pos + kw.length);
-            }
-            kwScore += 4 + Math.min(3, hits - 1);
-          } else if (stem.length >= 4 && abstractLower.includes(stem)) {
-            kwScore += 2.5;
-          }
-
-          // Venue / publication match
-          if (pubLower.includes(kw)) {
-            kwScore += 2;
-          }
-
-          // Full-text index match from Zotero.Search
-          if (ftKwSet.has(kw)) {
-            kwScore += 5;
-          }
-
-          if (kwScore > 0) {
-            matchedKeywordsCount++;
-            score += kwScore;
-          }
-        }
-
-        // Coverage bonus for matching multiple distinct query keywords
-        if (matchedKeywordsCount > 1) {
-          score += matchedKeywordsCount * 5;
-        }
-
-        if (score > 0) {
-          // Slight tie-breaker for items with rich metadata/attachments
-          if (abstract.trim().length > 40) score += 0.3;
-          try {
-            const attIds = item.getAttachments ? (item.getAttachments() || []) : [];
-            if (attIds.length > 0) score += 0.2;
-          } catch (_) {}
-          scored.push({ item, score, matchedKeywordsCount });
-        }
-      } catch (_) {}
-    }
-
-    // 4. Fallback prefix match if fewer than `minResults` items matched
-    if (scored.length < minResults && keywordEntries.length > 0) {
-      const alreadyIds = new Set(scored.map(s => s.item.id));
-      for (const item of candidates) {
-        if (alreadyIds.has(item.id)) continue;
-        try {
-          const hay = [
-            item.getField("title") || "",
-            item.getField("abstractNote") || "",
-            (item.getTags ? (item.getTags() || []) : []).map(t => t.tag || t).join(" ")
-          ].join(" ").toLowerCase();
-
-          let fallbackScore = 0;
-          for (const { kw } of keywordEntries) {
-            const prefix = kw.slice(0, Math.min(4, kw.length));
-            if (prefix.length >= 3 && hay.includes(prefix)) {
-              fallbackScore += 1.5;
-            }
-          }
-          if (fallbackScore > 0) {
-            scored.push({ item, score: fallbackScore, matchedKeywordsCount: 1 });
-          }
-        } catch (_) {}
+      }
+      if (score > 0) {
+        if (hits > 1) score += hits * 2;
+        scored.push({ id: e.id, score });
       }
     }
 
     if (scored.length === 0) return [];
-
     scored.sort((a, b) => b.score - a.score);
 
-    // 5. Select between minResults (2) and maxResults (5) papers
     const topScore = scored[0].score;
-    const chosenItems = [];
-    for (let i = 0; i < scored.length && chosenItems.length < maxResults; i++) {
-      const entry = scored[i];
-      if (chosenItems.length < minResults || entry.score >= topScore * 0.28) {
-        chosenItems.push(entry.item);
+    const chosenIds = [];
+    for (let i = 0; i < scored.length && chosenIds.length < maxResults; i++) {
+      if (chosenIds.length < minResults || scored[i].score >= topScore * 0.4) {
+        chosenIds.push(scored[i].id);
       }
     }
 
-    Zotero.debug(`[AcademicLens] Auto-search for "${query}" matched ${chosenItems.length} papers (out of ${scored.length} candidates).`);
+    const fetched = await Zotero.Items.getAsync(chosenIds);
+    const itemList = Array.isArray(fetched) ? fetched : (fetched ? [fetched] : []);
+    // Preserve relevance order
+    const byId = new Map(itemList.filter(Boolean).map(it => [it.id, it]));
+    const orderedItems = chosenIds.map(id => byId.get(id)).filter(Boolean);
 
-    // 6. Build docEntries and await PDF -> .txt extraction
+    Zotero.debug(`[AcademicLens] Fast keyword search for "${query}" matched ${orderedItems.length} paper(s) out of ${entries.length}.`);
+
+    // Build docEntries using cacheOnly extraction (reads existing .txt/.zotero-ft-cache in ~2ms, never stalls on PDF.js)
     const docEntries = [];
     const extractionPromises = [];
-    for (const item of chosenItems) {
-      const docEntry = await this.buildDocEntryFromItem(item, win);
+    for (const item of orderedItems) {
+      const docEntry = await this.buildDocEntryFromItem(item, win, {
+        cacheOnly: true,
+        skipExtraction: Boolean(this.abstractOnly),
+      });
       if (docEntry) {
         docEntries.push(docEntry);
-        if (docEntry._extractPromise && !this.abstractOnly) {
+        if (docEntry._extractPromise) {
           extractionPromises.push(docEntry._extractPromise);
         }
       }
@@ -1454,7 +1733,8 @@ Zotero.AcademicLens = {
     return docEntries;
   },
 
-  async extractItemPdfToTxt(item, directAttachment, docEntry, win) {
+  async extractItemPdfToTxt(item, directAttachment, docEntry, win, options = {}) {
+    const cacheOnly = Boolean(options.cacheOnly);
     try {
       const candidateAttachments = [];
       if (directAttachment) {
@@ -1471,17 +1751,19 @@ Zotero.AcademicLens = {
           }
         } catch (_) {}
 
-        try {
-          const attIds = (typeof item.getAttachments === "function") ? (item.getAttachments() || []) : [];
-          if (attIds.length > 0) {
-            const atts = await Zotero.Items.getAsync(attIds);
-            for (const a of (Array.isArray(atts) ? atts : [atts])) {
-              if (a && !candidateAttachments.some(existing => existing.id === a.id)) {
-                candidateAttachments.push(a);
+        if (!cacheOnly || candidateAttachments.length === 0) {
+          try {
+            const attIds = (typeof item.getAttachments === "function") ? (item.getAttachments() || []) : [];
+            if (attIds.length > 0) {
+              const atts = await Zotero.Items.getAsync(attIds);
+              for (const a of (Array.isArray(atts) ? atts : [atts])) {
+                if (a && !candidateAttachments.some(existing => existing.id === a.id)) {
+                  candidateAttachments.push(a);
+                }
               }
             }
-          }
-        } catch (_) {}
+          } catch (_) {}
+        }
       }
 
       const isPdfAtt = (att) => Boolean(
@@ -1533,11 +1815,11 @@ Zotero.AcademicLens = {
           } catch (_) {}
         }
 
-        // 2. Option A: Zotero's built-in .zotero-ft-cache + Zotero.Fulltext.indexItems
+        // 2. Zotero's built-in .zotero-ft-cache (only trigger full indexing if not cacheOnly)
         if (!extractedText || !extractedText.trim()) {
           try {
             let cacheFile = Zotero.Fulltext?.getItemCacheFile?.(pdfAtt);
-            if (!cacheFile || !cacheFile.exists()) {
+            if ((!cacheFile || !cacheFile.exists()) && !cacheOnly) {
               try {
                 await Zotero.Fulltext?.indexItems?.([pdfAtt.id], { complete: true });
               } catch (_) {
@@ -1553,8 +1835,8 @@ Zotero.AcademicLens = {
           }
         }
 
-        // 3. Fallback: Zotero.PDFWorker.getFullText or Zotero.Fulltext.getItemContent
-        if (!extractedText || !extractedText.trim()) {
+        // 3. Fallback: Zotero.PDFWorker.getFullText or Zotero.Fulltext.getItemContent (skipped in cacheOnly fast mode)
+        if (!cacheOnly && (!extractedText || !extractedText.trim())) {
           try {
             const workerRes = await Zotero.PDFWorker?.getFullText?.(pdfAtt.id);
             if (workerRes && typeof workerRes.text === "string" && workerRes.text.trim()) {
@@ -1563,7 +1845,7 @@ Zotero.AcademicLens = {
           } catch (_) {}
         }
 
-        if (!extractedText || !extractedText.trim()) {
+        if (!cacheOnly && (!extractedText || !extractedText.trim())) {
           try {
             const itemContent = await Zotero.Fulltext?.getItemContent?.(pdfAtt.id);
             if (itemContent && typeof itemContent.content === "string") {
@@ -1574,8 +1856,8 @@ Zotero.AcademicLens = {
           } catch (_) {}
         }
 
-        // 4. Write converted .txt file alongside the PDF in Zotero storage
-        if (extractedText && extractedText.trim() && targetTxtPath && !savedTxtPath) {
+        // 4. Write converted .txt file alongside the PDF in Zotero storage (only outside cacheOnly fast mode)
+        if (!cacheOnly && extractedText && extractedText.trim() && targetTxtPath && !savedTxtPath) {
           try {
             if (typeof IOUtils !== "undefined" && IOUtils.writeUTF8) {
               await IOUtils.writeUTF8(targetTxtPath, extractedText);
@@ -1611,7 +1893,9 @@ Zotero.AcademicLens = {
       Zotero.debug("[AcademicLens] PDF extraction error: " + err);
     } finally {
       docEntry.isExtracting = false;
-      this.renderDocumentChips(win);
+      if (!cacheOnly) {
+        this.renderDocumentChips(win);
+      }
     }
   },
 
@@ -1667,9 +1951,9 @@ Zotero.AcademicLens = {
           devToggleBtn.classList.toggle("active", Boolean(this.abstractOnly));
           devToggleBtn.setAttribute("aria-pressed", this.abstractOnly ? "true" : "false");
           devToggleBtn.textContent = this.abstractOnly ? "Abstract-Only: ON" : "Mode: PDF + Abstract";
-          devToggleBtn.style.borderColor = this.abstractOnly ? "rgba(196,154,69,0.35)" : "#343440";
-          devToggleBtn.style.background = this.abstractOnly ? "rgba(196,154,69,0.12)" : "#26262f";
-          devToggleBtn.style.color = this.abstractOnly ? "#d4b068" : "#a0a0b0";
+          devToggleBtn.style.borderColor = this.abstractOnly ? "#70707e" : "#484854";
+          devToggleBtn.style.background = this.abstractOnly ? "#484854" : "#32323a";
+          devToggleBtn.style.color = "#ffffff";
         }
 
         if (!listContainer) return;
@@ -1699,12 +1983,12 @@ Zotero.AcademicLens = {
           chip.innerHTML = `
             <div class="al-doc-info">
               <div class="al-doc-header-row">
-                <span class="al-doc-header">[[${idx + 1}]] ${this.escapeHtml(doc.display)}</span>
+                <span class="al-doc-header">[${idx + 1}] ${this.escapeHtml(doc.display)}</span>
                 ${badgeHtml}
               </div>
               <div class="al-doc-title" title="${this.escapeHtml(doc.title)}">${this.escapeHtml(doc.title)}</div>
             </div>
-            <span class="al-doc-remove" role="button" tabindex="0" title="Remove source" aria-label="Remove source" style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;min-width:20px;min-height:20px;border-radius:4px;background:transparent;border:1px solid transparent;color:#767686;font-size:11px;font-weight:500;cursor:pointer;flex-shrink:0;user-select:none;margin-left:6px;line-height:1;text-align:center;">✕</span>
+            <span class="al-doc-remove" role="button" tabindex="0" title="Remove source" aria-label="Remove source" style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;min-width:20px;min-height:20px;border-radius:4px;background:#32323a;border:1px solid #484854;color:#ffffff;font-size:11px;font-weight:500;cursor:pointer;flex-shrink:0;user-select:none;margin-left:6px;line-height:1;text-align:center;">✕</span>
           `;
           const rmBtn = chip.querySelector(".al-doc-remove");
           rmBtn?.addEventListener("click", (e) => {
@@ -1889,11 +2173,11 @@ Zotero.AcademicLens = {
       }
 
       return (
-        `--- START SOURCE [[${idx + 1}]] ---\n` +
+        `--- START SOURCE [${idx + 1}] ---\n` +
         `Title: ${doc.title}\n` +
         `Authors: ${doc.authors} (${doc.year})\n` +
         `${bodySection}\n` +
-        `--- END SOURCE [[${idx + 1}]] ---`
+        `--- END SOURCE [${idx + 1}] ---`
       );
     }).join("\n\n");
   },
@@ -1913,14 +2197,14 @@ Zotero.AcademicLens = {
     hdr.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
 
     const titleEl = doc.createElement("span");
-    titleEl.style.cssText = "font-size:10.5px;font-weight:500;color:#a0a0b0;font-variant-numeric:tabular-nums;";
+    titleEl.style.cssText = "font-size:10.5px;font-weight:500;color:#ffffff;font-variant-numeric:tabular-nums;";
     titleEl.textContent = `Matched Library Papers (${matchedDocs.length})`;
     hdr.appendChild(titleEl);
 
     const addAllBtn = doc.createElement("span");
     addAllBtn.setAttribute("role", "button");
     addAllBtn.setAttribute("tabindex", "0");
-    addAllBtn.style.cssText = "display:inline-flex;align-items:center;padding:2px 7px;background:#26262f;border:1px solid #343440;border-radius:4px;color:#b8aee0;font-size:10px;font-weight:500;cursor:pointer;user-select:none;";
+    addAllBtn.style.cssText = "display:inline-flex;align-items:center;padding:2px 7px;background:#32323a;border:1px solid #484854;border-radius:4px;color:#ffffff;font-size:10px;font-weight:500;cursor:pointer;user-select:none;";
     addAllBtn.textContent = "+ Pin All to Sources";
     addAllBtn.title = "Add all matched papers to Selected Sources for follow-up questions";
     addAllBtn.addEventListener("click", (e) => {
@@ -1952,8 +2236,8 @@ Zotero.AcademicLens = {
       topLine.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
 
       const citeSpan = doc.createElement("span");
-      citeSpan.style.cssText = "font-size:11px;font-weight:600;color:#b8aee0;font-variant-numeric:tabular-nums;";
-      citeSpan.textContent = `[[${idx + 1}]] ${d.display}`;
+      citeSpan.style.cssText = "font-size:11px;font-weight:600;color:#ffffff;font-variant-numeric:tabular-nums;";
+      citeSpan.textContent = `[${idx + 1}] ${d.display}`;
       topLine.appendChild(citeSpan);
 
       const badge = doc.createElement("span");
@@ -1966,7 +2250,7 @@ Zotero.AcademicLens = {
       info.appendChild(topLine);
 
       const paperTitle = doc.createElement("div");
-      paperTitle.style.cssText = "font-size:11px;color:#a0a0b0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+      paperTitle.style.cssText = "font-size:11px;color:#d4d4dc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
       paperTitle.textContent = d.title;
       info.appendChild(paperTitle);
 
@@ -1975,7 +2259,7 @@ Zotero.AcademicLens = {
       const addOneBtn = doc.createElement("span");
       addOneBtn.setAttribute("role", "button");
       addOneBtn.setAttribute("tabindex", "0");
-      addOneBtn.style.cssText = "display:inline-flex;align-items:center;padding:2px 6px;background:#26262f;border:1px solid #343440;border-radius:4px;color:#a0a0b0;font-size:10px;font-weight:500;cursor:pointer;user-select:none;flex-shrink:0;";
+      addOneBtn.style.cssText = "display:inline-flex;align-items:center;padding:2px 6px;background:#32323a;border:1px solid #484854;border-radius:4px;color:#ffffff;font-size:10px;font-weight:500;cursor:pointer;user-select:none;flex-shrink:0;";
       addOneBtn.textContent = "+ Pin";
       addOneBtn.title = "Add this paper to Selected Sources";
       addOneBtn.addEventListener("click", (e) => {
@@ -2009,6 +2293,1233 @@ Zotero.AcademicLens = {
     }
   },
 
+  /* ============================================================
+     FAISS Indexing & Retrieval (ported from app.py)
+  ============================================================ */
+
+  async getIndexesDir() {
+    try {
+      let baseDir = Zotero.DataDirectory?.dir || "";
+      if (!baseDir && typeof PathUtils !== "undefined" && PathUtils.profileDir) {
+        baseDir = PathUtils.profileDir;
+      }
+      if (!baseDir) return null;
+
+      const dirPath = (typeof PathUtils !== "undefined" && PathUtils.join)
+        ? PathUtils.join(baseDir, "academic-lens-indexes")
+        : (baseDir.replace(/[\\/]+$/, "") + "/academic-lens-indexes");
+
+      if (typeof IOUtils !== "undefined" && IOUtils.makeDirectory) {
+        await IOUtils.makeDirectory(dirPath, { ignoreExisting: true, createAncestors: true });
+      } else if (Zotero.File?.pathToFile) {
+        const nsDir = Zotero.File.pathToFile(dirPath);
+        if (nsDir && !nsDir.exists()) {
+          nsDir.create(Components.interfaces.nsIFile.DIRECTORY_TYPE, 0o755);
+        }
+      }
+      return dirPath;
+    } catch (err) {
+      Zotero.debug("[AcademicLens] getIndexesDir error: " + err);
+      return null;
+    }
+  },
+
+  /**
+   * Opens the FAISS indexes directory (<ZoteroDataDir>/academic-lens-indexes)
+   * in Finder (macOS), File Explorer (Windows), or the system file manager (Linux).
+   */
+  async openIndexesFolder() {
+    const dirPath = await this.getIndexesDir();
+    if (!dirPath) {
+      throw new Error("Could not resolve Academic Lens indexes directory.");
+    }
+
+    let nsDir = null;
+    try {
+      if (Zotero.File?.pathToFile) {
+        nsDir = Zotero.File.pathToFile(dirPath);
+      } else if (typeof Components !== "undefined" && Components.classes) {
+        nsDir = Components.classes["@mozilla.org/file/local;1"]
+          .createInstance(Components.interfaces.nsIFile);
+        nsDir.initWithPath(dirPath);
+      }
+    } catch (_) {}
+
+    if (nsDir) {
+      try {
+        if (!nsDir.exists()) {
+          nsDir.create(Components.interfaces.nsIFile.DIRECTORY_TYPE, 0o755);
+        }
+      } catch (_) {}
+
+      try {
+        nsDir.launch();
+        return dirPath;
+      } catch (_) {
+        try {
+          nsDir.reveal();
+          return dirPath;
+        } catch (_) {}
+      }
+    }
+
+    if (typeof Zotero !== "undefined" && Zotero.launchURL) {
+      const normalized = dirPath.replace(/\\/g, "/");
+      const fileUrl = normalized.startsWith("/") ? ("file://" + normalized) : ("file:///" + normalized);
+      Zotero.launchURL(fileUrl);
+      return dirPath;
+    }
+
+    throw new Error("Unable to open folder in file manager: " + dirPath);
+  },
+
+  sanitizeIndexName(rawName) {
+    if (!rawName) return "faiss_index";
+    return String(rawName)
+      .trim()
+      .replace(/\.(bin|faiss|pkl|json)$/i, "")
+      .replace(/[^a-zA-Z0-9._-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 64) || "faiss_index";
+  },
+
+  /**
+   * Port of LangChain's RecursiveCharacterTextSplitter from app.py:
+   *   RecursiveCharacterTextSplitter(chunk_size=256, chunk_overlap=50, separators=["\n\n", "\n", ".", " ", ""])
+   */
+  recursiveCharacterTextSplit(text, chunkSize = 256, chunkOverlap = 50, separators = ["\n\n", "\n", ".", " ", ""]) {
+    const clean = String(text || "").trim();
+    if (!clean) return [];
+    if (clean.length <= chunkSize) return [clean];
+
+    const splitRec = (str, sepIdx) => {
+      if (str.length <= chunkSize || sepIdx >= separators.length) {
+        const hardChunks = [];
+        const step = Math.max(1, chunkSize - chunkOverlap);
+        for (let i = 0; i < str.length; i += step) {
+          const piece = str.slice(i, i + chunkSize).trim();
+          if (piece) hardChunks.push(piece);
+          if (i + chunkSize >= str.length) break;
+        }
+        return hardChunks;
+      }
+
+      const sep = separators[sepIdx];
+      if (sep === "") {
+        return splitRec(str, separators.length);
+      }
+
+      const rawParts = str.split(sep);
+      if (rawParts.length <= 1) {
+        return splitRec(str, sepIdx + 1);
+      }
+
+      const parts = [];
+      for (let i = 0; i < rawParts.length; i++) {
+        const p = (i < rawParts.length - 1 && sep === ".") ? (rawParts[i] + ".") : rawParts[i];
+        if (p.trim()) parts.push(p.trim());
+      }
+
+      const merged = [];
+      let current = "";
+      const joiner = (sep === "\n\n" || sep === "\n") ? "\n" : " ";
+
+      for (const part of parts) {
+        if (part.length > chunkSize) {
+          if (current) {
+            merged.push(current);
+            current = "";
+          }
+          const subPieces = splitRec(part, sepIdx + 1);
+          for (const sp of subPieces) merged.push(sp);
+          continue;
+        }
+
+        const candidate = current ? (current + joiner + part) : part;
+        if (candidate.length <= chunkSize) {
+          current = candidate;
+        } else {
+          if (current) merged.push(current);
+          // Carry overlap from the end of `current`
+          if (chunkOverlap > 0 && current.length > chunkOverlap) {
+            let overlapTail = current.slice(current.length - chunkOverlap);
+            const firstSpace = overlapTail.indexOf(" ");
+            if (firstSpace > 0 && firstSpace < overlapTail.length - 1) {
+              overlapTail = overlapTail.slice(firstSpace + 1);
+            }
+            const overlappedCandidate = (overlapTail + joiner + part).trim();
+            current = overlappedCandidate.length <= chunkSize ? overlappedCandidate : part;
+          } else {
+            current = part;
+          }
+        }
+      }
+      if (current) merged.push(current);
+      return merged;
+    };
+
+    return splitRec(clean, 0);
+  },
+
+  /**
+   * Port of build_chunks_from_folder in app.py (lines 303-313).
+   * Splits each selected Zotero document into chunks with source metadata.
+   */
+  buildChunksFromDocs(docs, chunkSize = 256, chunkOverlap = 50) {
+    const chunkDocs = [];
+    const list = Array.isArray(docs) ? docs : [];
+
+    for (const doc of list) {
+      if (!doc) continue;
+      const useFullText = !this.abstractOnly && doc.fullText && doc.fullText.trim().length > 0;
+      const rawBody = useFullText
+        ? `${doc.title}. ${doc.authors} (${doc.year}). ${doc.abstract || ""}\n${doc.fullText}`
+        : `${doc.title}. ${doc.authors} (${doc.year}). ${doc.abstract || "No abstract available."}`;
+
+      const raw = this.normalizeWs(this.stripBracketCitations(rawBody));
+      if (!raw) continue;
+
+      const chunks = this.recursiveCharacterTextSplit(raw, chunkSize, chunkOverlap);
+      const sourcePath = doc.txtPath || `${doc.display} - ${doc.title}.txt`;
+
+      chunks.forEach((ch, i) => {
+        chunkDocs.push({
+          page_content: ch,
+          metadata: {
+            source: sourcePath,
+            docId: doc.id,
+            title: doc.title,
+            authors: doc.authors,
+            firstAuthor: doc.firstAuthor,
+            year: doc.year,
+            display: doc.display,
+            url: doc.url || "#",
+            abstract: doc.abstract || "",
+            hasPdf: Boolean(doc.hasPdf || useFullText),
+            chunk_index: i,
+            total_chars: raw.length
+          }
+        });
+      });
+    }
+    return chunkDocs;
+  },
+
+  /**
+   * Deterministic 512-dim local feature-hashing + n-gram/word-stem embedder.
+   * Used when the endpoint does not expose /v1/embeddings so FAISS IndexFlatIP
+   * creation and cosine retrieval work reliably on any local setup.
+   */
+  computeLocalEmbeddings(inputs, dim = 512) {
+    const stopWords = new Set([
+      "the", "and", "for", "that", "this", "with", "from", "what", "are", "how",
+      "was", "were", "been", "have", "has", "had", "into", "onto", "within",
+      "these", "those", "their", "they", "them", "there", "here", "some", "such"
+    ]);
+
+    const fnv1a = (str, seed = 2166136261) => {
+      let h = seed >>> 0;
+      for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
+      }
+      return h >>> 0;
+    };
+
+    const stem = (w) => {
+      if (w.length < 5) return w;
+      return w.replace(/(?:ing|tion|sion|ment|ness|able|ible|ive|ous|ies|es|ed|s)$/i, (m) => (m === "ies" ? "y" : "")) || w;
+    };
+
+    return (inputs || []).map(text => {
+      const vec = new Float32Array(dim);
+      const clean = String(text || "")
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s-]/gu, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      const words = clean.split(" ").filter(w => w.length >= 2);
+      for (let i = 0; i < words.length; i++) {
+        const w = words[i];
+        const weight = stopWords.has(w) ? 0.25 : 1.5;
+        const st = stem(w);
+
+        // Unigram + stemmed unigram
+        const h1 = fnv1a(w);
+        vec[h1 % dim] += (h1 & 1 ? 1 : -1) * weight;
+
+        const hStem = fnv1a("st:" + st);
+        vec[hStem % dim] += (hStem & 1 ? 1 : -1) * (weight * 1.2);
+
+        // Word bigram
+        if (i + 1 < words.length) {
+          const bg = w + "_" + words[i + 1];
+          const hBg = fnv1a("bg:" + bg);
+          vec[hBg % dim] += (hBg & 1 ? 1 : -1) * (weight * 0.9);
+        }
+
+        // Character 3-grams and 4-grams for morphological/fuzzy matching
+        if (!stopWords.has(w) && w.length >= 3) {
+          const padded = `^${w}$`;
+          for (let j = 0; j <= padded.length - 3; j++) {
+            const tri = padded.slice(j, j + 3);
+            const hTri = fnv1a("c3:" + tri);
+            vec[hTri % dim] += (hTri & 1 ? 1 : -1) * 0.35;
+          }
+        }
+      }
+
+      // L2 normalize row
+      let normSq = 0;
+      for (let d = 0; d < dim; d++) normSq += vec[d] * vec[d];
+      const norm = Math.sqrt(normSq) + 1e-8;
+      const out = new Array(dim);
+      for (let d = 0; d < dim; d++) out[d] = vec[d] / norm;
+      return out;
+    });
+  },
+
+  async computeLocalEmbeddingsAsync(inputs, dim = 512, onProgress = null) {
+    const list = inputs || [];
+    const total = list.length;
+    if (total === 0) return [];
+    const batchSize = 150;
+    const out = [];
+    for (let i = 0; i < total; i += batchSize) {
+      const slice = list.slice(i, i + batchSize);
+      const vecs = this.computeLocalEmbeddings(slice, dim);
+      for (let k = 0; k < vecs.length; k++) out.push(vecs[k]);
+      if (typeof onProgress === "function") {
+        try { onProgress(Math.min(total, i + slice.length), total); } catch (_) {}
+      }
+      if (i + batchSize < total) {
+        await new Promise(r => setTimeout(r, 0));
+      }
+    }
+    return out;
+  },
+
+  /**
+   * Port of call_nexa_embeddings in app.py (lines 225-241).
+   * Calls /v1/embeddings in batches of B=64; falls back cleanly to local 512-dim
+   * embeddings if the active endpoint does not serve an embeddings model.
+   */
+  async callNexaEmbeddings(inputs, win = null, forceMode = null, onProgress = null) {
+    if (!inputs || inputs.length === 0) {
+      return { vectors: [], embedMode: "local", embedModel: "local-512", dim: 512 };
+    }
+
+    if (forceMode === "local") {
+      const vecs = typeof onProgress === "function"
+        ? await this.computeLocalEmbeddingsAsync(inputs, 512, onProgress)
+        : this.computeLocalEmbeddings(inputs, 512);
+      return {
+        vectors: vecs,
+        embedMode: "local",
+        embedModel: "local-512",
+        dim: 512
+      };
+    }
+
+    const base = (this.endpoint || this.DEFAULT_ENDPOINT).replace(/\/+$/, "");
+    const url = `${base}/v1/embeddings`;
+    const fetchFunc = (win && win.fetch) || (typeof fetch !== "undefined" ? fetch : (typeof window !== "undefined" ? window.fetch : null));
+
+    if (fetchFunc && this.connectionEnabled && !this._embedEndpointFailed.has(base)) {
+      const candidateModels = Array.from(new Set([
+        this.embedModel || this.DEFAULT_EMBED_MODEL,
+        this.modelName || this.DEFAULT_MODEL
+      ].filter(Boolean)));
+
+      let anyServerSuccess = false;
+      for (const candidateModel of candidateModels) {
+        try {
+          const out = [];
+          const B = 64;
+          let valid = true;
+
+          for (let i = 0; i < inputs.length; i += B) {
+            const batch = inputs.slice(i, i + B);
+            const resp = await fetchFunc(url, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer ollama"
+              },
+              body: JSON.stringify({
+                model: candidateModel,
+                input: batch,
+                encoding_format: "float"
+              })
+            });
+
+            if (!resp.ok) {
+              valid = false;
+              break;
+            }
+
+            const data = await resp.json();
+            const dataArr = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.embedding) ? [{ index: 0, embedding: data.embedding }] : []);
+            if (dataArr.length === 0) {
+              valid = false;
+              break;
+            }
+
+            const vecs = new Array(batch.length).fill(null);
+            for (const item of dataArr) {
+              const idx = typeof item.index === "number" ? item.index : 0;
+              const vec = item.embedding;
+              if (idx >= 0 && idx < batch.length && Array.isArray(vec) && vec.length > 0) {
+                vecs[idx] = vec;
+              }
+            }
+            if (vecs.some(v => v === null)) {
+              for (let k = 0; k < batch.length; k++) {
+                const fallbackVec = dataArr[k]?.embedding;
+                if (Array.isArray(fallbackVec) && fallbackVec.length > 0) {
+                  vecs[k] = fallbackVec;
+                }
+              }
+            }
+            if (vecs.some(v => !Array.isArray(v) || v.length === 0)) {
+              valid = false;
+              break;
+            }
+            out.push(...vecs);
+            if (typeof onProgress === "function") {
+              try { onProgress(out.length, inputs.length); } catch (_) {}
+            }
+          }
+
+          if (valid && out.length === inputs.length && out[0]?.length > 0) {
+            anyServerSuccess = true;
+            return {
+              vectors: out,
+              embedMode: "server",
+              embedModel: candidateModel,
+              dim: out[0].length
+            };
+          }
+        } catch (err) {
+          Zotero.debug(`[AcademicLens] /v1/embeddings with model "${candidateModel}" unavailable (${err.message}); trying fallback.`);
+        }
+      }
+
+      if (!anyServerSuccess) {
+        // Remember this chat-only endpoint has no /v1/embeddings so future queries skip failing probes
+        this._embedEndpointFailed.add(base);
+      }
+    }
+
+    // Fallback: deterministic 512-dim local embeddings
+    const localVecs = typeof onProgress === "function"
+      ? await this.computeLocalEmbeddingsAsync(inputs, 512, onProgress)
+      : this.computeLocalEmbeddings(inputs, 512);
+    return {
+      vectors: localVecs,
+      embedMode: "local",
+      embedModel: "local-512",
+      dim: 512
+    };
+  },
+
+  /**
+   * Port of L2 normalization in _ServerEmbeddingRetriever.__init__ (app.py lines 323-324):
+   *   mat = np.array(vecs, dtype=np.float32)
+   *   mat /= (np.linalg.norm(mat, axis=1, keepdims=True) + 1e-8)
+   */
+  l2NormalizeMatrix(vecs, dim) {
+    const ntotal = vecs.length;
+    const flat = new Float32Array(ntotal * dim);
+    for (let i = 0; i < ntotal; i++) {
+      const row = vecs[i];
+      let sumSq = 0;
+      for (let j = 0; j < dim; j++) {
+        const val = Number(row[j]) || 0;
+        sumSq += val * val;
+      }
+      const norm = Math.sqrt(sumSq) + 1e-8;
+      const offset = i * dim;
+      for (let j = 0; j < dim; j++) {
+        flat[offset + j] = (Number(row[j]) || 0) / norm;
+      }
+    }
+    return flat;
+  },
+
+  /**
+   * Serializes an L2-normalized Float32Array matrix into a genuine binary
+   * FAISS IndexFlatIP ("IxFI") file compatible with faiss.read_index() in Python.
+   */
+  serializeFaissIndexFlatIP(flatFloat32, ntotal, dim) {
+    const headerSize = 45;
+    const floatBytesLen = ntotal * dim * 4;
+    const out = new Uint8Array(headerSize + floatBytesLen);
+    const dv = new DataView(out.buffer);
+
+    // 0..3: Magic "IxFI" (IndexFlatIP)
+    out[0] = 0x49; // 'I'
+    out[1] = 0x78; // 'x'
+    out[2] = 0x46; // 'F'
+    out[3] = 0x49; // 'I'
+
+    // 4..7: int32 d
+    dv.setInt32(4, dim, true);
+
+    // 8..15: int64 ntotal
+    if (typeof dv.setBigInt64 === "function") {
+      dv.setBigInt64(8, BigInt(ntotal), true);
+      dv.setBigInt64(16, BigInt(0x100000), true);
+      dv.setBigInt64(24, BigInt(0x100000), true);
+    } else {
+      dv.setInt32(8, ntotal, true);
+      dv.setInt32(12, 0, true);
+      dv.setInt32(16, 0x100000, true);
+      dv.setInt32(20, 0, true);
+      dv.setInt32(24, 0x100000, true);
+      dv.setInt32(28, 0, true);
+    }
+
+    // 32: uint8 is_trained = 1
+    dv.setUint8(32, 1);
+
+    // 33..36: int32 metric_type = 0 (METRIC_INNER_PRODUCT)
+    dv.setInt32(33, 0, true);
+
+    // 37..44: uint64 array_size (ntotal * dim)
+    const totalFloats = ntotal * dim;
+    if (typeof dv.setBigUint64 === "function") {
+      dv.setBigUint64(37, BigInt(totalFloats), true);
+    } else {
+      dv.setUint32(37, totalFloats >>> 0, true);
+      dv.setUint32(41, Math.floor(totalFloats / 0x100000000), true);
+    }
+
+    // 45..end: raw float32 bytes
+    const floatBytes = new Uint8Array(flatFloat32.buffer, flatFloat32.byteOffset, flatFloat32.byteLength);
+    out.set(floatBytes, headerSize);
+    return out;
+  },
+
+  /**
+   * Deserializes a binary FAISS IndexFlatIP ("IxFI") file into { dim, ntotal, vectors: Float32Array }.
+   */
+  deserializeFaissIndexFlatIP(uint8Array) {
+    if (!uint8Array || uint8Array.byteLength < 45) {
+      throw new Error("Invalid FAISS binary file (too short)");
+    }
+    const dv = new DataView(uint8Array.buffer, uint8Array.byteOffset, uint8Array.byteLength);
+    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+    if (magic !== "IxFI" && magic !== "IxF2") {
+      throw new Error(`Unsupported FAISS index magic: ${magic}`);
+    }
+    const dim = dv.getInt32(4, true);
+    const ntotal = (typeof dv.getBigInt64 === "function")
+      ? Number(dv.getBigInt64(8, true))
+      : dv.getInt32(8, true);
+
+    const expectedFloatBytes = ntotal * dim * 4;
+    const rawVecBytes = uint8Array.subarray(45, 45 + expectedFloatBytes);
+    const aligned = new Uint8Array(rawVecBytes.byteLength);
+    aligned.set(rawVecBytes);
+    const vectors = new Float32Array(aligned.buffer);
+    return { dim, ntotal, vectors };
+  },
+
+  deriveIndexName(docs = [], preferredName = null) {
+    if (preferredName && String(preferredName).trim()) {
+      return this.sanitizeIndexName(preferredName);
+    }
+    const list = Array.isArray(docs) ? docs : [];
+    if (list.length === 0) return "faiss_index";
+    const first = list[0];
+    const author = String(first.firstAuthor || "Library").replace(/[^a-zA-Z0-9]+/g, "");
+    const year = String(first.year || "").replace(/[^0-9]+/g, "");
+    if (list.length === 1) {
+      return this.sanitizeIndexName([author, year].filter(Boolean).join("_") || "paper_index");
+    }
+    const base = [author || "Library", year, `${list.length}papers`].filter(Boolean).join("_");
+    return this.sanitizeIndexName(base);
+  },
+
+  setIndexProgress(percent, label = "", state = "running") {
+    if (this._indexProgressTimer) {
+      try { clearTimeout(this._indexProgressTimer); } catch (_) {}
+      this._indexProgressTimer = null;
+    }
+    const pct = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+
+    const wins = [];
+    if (this.windows) {
+      for (const [w] of this.windows) {
+        if (w && !w.closed && w.document) wins.push(w);
+      }
+    }
+    try {
+      const mw = (typeof Zotero !== "undefined" && Zotero.getMainWindow) ? Zotero.getMainWindow() : null;
+      if (mw && !mw.closed && mw.document && !wins.includes(mw)) wins.push(mw);
+    } catch (_) {}
+
+    wins.forEach(w => {
+      w.document.querySelectorAll("#al-index-progress-wrap").forEach(wrap => {
+        wrap.style.display = "flex";
+        wrap.setAttribute("aria-valuenow", String(pct));
+        wrap.classList.remove("complete", "error");
+        if (state === "complete") wrap.classList.add("complete");
+        if (state === "error") wrap.classList.add("error");
+
+        const labelEl = wrap.querySelector("#al-index-progress-label");
+        const pctEl   = wrap.querySelector("#al-index-progress-pct");
+        const fillEl  = wrap.querySelector("#al-index-progress-fill");
+        if (labelEl && label) labelEl.textContent = label;
+        if (pctEl) pctEl.textContent = `${pct}%`;
+        if (fillEl) fillEl.style.width = `${pct}%`;
+      });
+    });
+  },
+
+  hideIndexProgress(delayMs = 0) {
+    if (this._indexProgressTimer) {
+      try { clearTimeout(this._indexProgressTimer); } catch (_) {}
+      this._indexProgressTimer = null;
+    }
+    const doHide = () => {
+      const wins = [];
+      if (this.windows) {
+        for (const [w] of this.windows) {
+          if (w && !w.closed && w.document) wins.push(w);
+        }
+      }
+      try {
+        const mw = (typeof Zotero !== "undefined" && Zotero.getMainWindow) ? Zotero.getMainWindow() : null;
+        if (mw && !mw.closed && mw.document && !wins.includes(mw)) wins.push(mw);
+      } catch (_) {}
+
+      wins.forEach(w => {
+        w.document.querySelectorAll("#al-index-progress-wrap").forEach(wrap => {
+          wrap.style.display = "none";
+          wrap.classList.remove("complete", "error");
+          const fillEl = wrap.querySelector("#al-index-progress-fill");
+          if (fillEl) fillEl.style.width = "0%";
+        });
+      });
+    };
+
+    if (delayMs > 0) {
+      this._indexProgressTimer = setTimeout(() => {
+        this._indexProgressTimer = null;
+        doHide();
+      }, delayMs);
+    } else {
+      doHide();
+    }
+  },
+
+  setIndexStatus(root, msg, type = "info") {
+    const colorMap = {
+      success: "#7bc09d",
+      warn:    "#d4b068",
+      error:   "#d48787",
+      info:    "#d4d4dc"
+    };
+    const applyToEl = (statusEl) => {
+      if (!statusEl) return;
+      if (!msg) {
+        statusEl.textContent = "";
+        statusEl.style.display = "none";
+        statusEl.className = "al-index-status";
+        return;
+      }
+      statusEl.textContent = msg;
+      statusEl.className = `al-index-status ${type || "info"}`;
+      statusEl.style.color = colorMap[type] || colorMap.info;
+      statusEl.style.display = "block";
+    };
+
+    if (root) {
+      root.querySelectorAll(".al-index-status").forEach(applyToEl);
+    } else {
+      for (const [win] of this.windows) {
+        if (!win || win.closed || !win.document) continue;
+        win.document.querySelectorAll(".al-index-status").forEach(applyToEl);
+      }
+    }
+  },
+
+  async activateSavedIndex(indexName, win = null, root = null) {
+    const target = String(indexName || "").trim();
+    if (!target) {
+      this.activeIndexName = "";
+      this.saveSettings();
+      this.renderIndexDropdowns("Index deactivated — using Selected Sources / Fast Library Search.", "info");
+      return null;
+    }
+
+    this.activeIndexName = target;
+    this.saveSettings();
+    this.renderIndexDropdowns(`Activating index "${target}"…`, "info");
+
+    const entry = await this.getOrLoadFaissIndex(target, win);
+    if (!entry) {
+      this.activeIndexName = "";
+      this.saveSettings();
+      this.renderIndexDropdowns(`Could not load saved index "${target}".`, "error");
+      return null;
+    }
+
+    const pCount = entry.paperCount || (entry.docsSummary ? entry.docsSummary.length : 0);
+    this.renderIndexDropdowns(
+      `Active index: ${entry.name} (${pCount} paper${pCount === 1 ? "" : "s"}, ${entry.ntotal || 0} chunks)`,
+      "success"
+    );
+    return entry;
+  },
+
+  renderIndexDropdowns(statusMsg = null, statusType = "info") {
+    const winsToUpdate = [];
+    if (this.windows) {
+      for (const [w] of this.windows) {
+        if (w && !w.closed && w.document) winsToUpdate.push(w);
+      }
+    }
+    try {
+      const mw = (typeof Zotero !== "undefined" && Zotero.getMainWindow) ? Zotero.getMainWindow() : null;
+      if (mw && !mw.closed && mw.document && !winsToUpdate.includes(mw)) {
+        winsToUpdate.push(mw);
+      }
+    } catch (_) {}
+
+    const entries = Array.from(this.savedIndexes.values()).sort((a, b) =>
+      String(b.createdAt || "").localeCompare(String(a.createdAt || ""))
+    );
+
+    const activeValid = Boolean(this.activeIndexName && this.savedIndexes.has(this.activeIndexName));
+    const activeEntry = activeValid ? this.savedIndexes.get(this.activeIndexName) : null;
+
+    winsToUpdate.forEach(w => {
+      const roots = w.document.querySelectorAll(".al-html-root");
+      roots.forEach(root => {
+        const selectEls = root.querySelectorAll(".al-index-select, #al-select-index");
+        selectEls.forEach(selectEl => {
+          const doc = root.ownerDocument || w.document;
+          selectEl.innerHTML = "";
+
+          const noneOpt = doc.createElement("option");
+          noneOpt.value = "";
+          noneOpt.textContent = entries.length > 0 ? "None (Auto)" : "No saved indexes";
+          selectEl.appendChild(noneOpt);
+
+          entries.forEach(entry => {
+            const opt = doc.createElement("option");
+            opt.value = entry.name;
+            const pCount = entry.paperCount || (entry.docsSummary ? entry.docsSummary.length : 0);
+            opt.textContent = `${entry.name} (${pCount}p, ${entry.ntotal || 0}c)`;
+            if (entry.name === this.activeIndexName) {
+              opt.selected = true;
+            }
+            selectEl.appendChild(opt);
+          });
+
+          selectEl.value = activeValid ? this.activeIndexName : "";
+          if (activeEntry) {
+            const pCount = activeEntry.paperCount || (activeEntry.docsSummary ? activeEntry.docsSummary.length : 0);
+            selectEl.title = `Active saved index: ${activeEntry.name} (${pCount} paper${pCount === 1 ? "" : "s"}, ${activeEntry.ntotal || 0} chunks). Choose another to switch or "None (Auto)" to deactivate.`;
+          } else {
+            selectEl.title = entries.length > 0
+              ? `Select one of ${entries.length} saved FAISS index(es) to activate or reactivate`
+              : "No saved FAISS indexes yet — click + Create New Index to save one";
+          }
+        });
+
+        const picker = root.querySelector("#al-index-picker");
+        const pill   = root.querySelector("#al-index-state-pill");
+        if (picker) {
+          picker.classList.toggle("has-active", activeValid);
+        }
+        if (pill) {
+          pill.classList.toggle("active", activeValid);
+          pill.classList.toggle("inactive", !activeValid);
+          pill.textContent = activeValid ? "Active" : "Off";
+          pill.title = activeValid
+            ? `Using saved index "${this.activeIndexName}"`
+            : "No saved index active (using Selected Sources or Fast Library Search)";
+        }
+
+        if (statusMsg !== null) {
+          this.setIndexStatus(root, statusMsg, statusType);
+        }
+      });
+    });
+  },
+
+  /**
+   * Builds a FAISS IndexFlatIP from the currently selected papers, writes
+   * <name>.bin and <name>.pkl (or faiss_index.bin + chunks_data.pkl for default)
+   * to disk with live progress bar updates, and activates it in the dropdown.
+   */
+  async createNewFaissIndex(rawName = null, win = null, root = null) {
+    const safeName = this.sanitizeIndexName(rawName || this.deriveIndexName(this.selectedDocuments));
+    const createBtn = root?.querySelector("#al-btn-create-index");
+
+    try {
+      if (this.selectedDocuments.length === 0) {
+        this.setIndexStatus(root, "No papers selected. Add papers to Selected Sources first.", "warn");
+        return null;
+      }
+
+      if (createBtn) {
+        createBtn.style.opacity = "0.65";
+        createBtn.style.pointerEvents = "none";
+      }
+
+      // 1. Wait for any in-flight PDF → .txt extractions (5% → 35%)
+      const pendingExtractions = this.selectedDocuments
+        .map(d => d._extractPromise)
+        .filter(Boolean);
+      this.setIndexProgress(8, `Preparing ${this.selectedDocuments.length} paper(s)…`, "running");
+      if (pendingExtractions.length > 0 && !this.abstractOnly) {
+        let done = 0;
+        const total = pendingExtractions.length;
+        await Promise.allSettled(
+          pendingExtractions.map(p =>
+            Promise.resolve(p).finally(() => {
+              done++;
+              const pct = 8 + Math.round((done / total) * 27);
+              this.setIndexProgress(pct, `Extracting PDFs (${done}/${total})…`, "running");
+            })
+          )
+        );
+      } else {
+        this.setIndexProgress(35, `Prepared ${this.selectedDocuments.length} paper(s)…`, "running");
+      }
+
+      const docsSnapshot = [...this.selectedDocuments];
+
+      // 2. Build chunks per document with smooth progress updates (35% → 45%)
+      const chunkDocs = [];
+      const chunkSize = this.DEFAULT_CHUNK_SIZE || 256;
+      const chunkOverlap = this.DEFAULT_CHUNK_OVERLAP || 50;
+      for (let i = 0; i < docsSnapshot.length; i++) {
+        const pieceChunks = this.buildChunksFromDocs([docsSnapshot[i]], chunkSize, chunkOverlap);
+        for (let k = 0; k < pieceChunks.length; k++) chunkDocs.push(pieceChunks[k]);
+        if ((i + 1) % 5 === 0 || i === docsSnapshot.length - 1) {
+          const pct = 35 + Math.round(((i + 1) / docsSnapshot.length) * 10);
+          this.setIndexProgress(pct, `Chunking papers (${i + 1}/${docsSnapshot.length})…`, "running");
+          await new Promise(r => setTimeout(r, 0));
+        }
+      }
+
+      if (chunkDocs.length === 0) {
+        this.setIndexProgress(100, "Could not extract text chunks from the selected papers.", "error");
+        this.hideIndexProgress(4500);
+        return null;
+      }
+
+      const texts = chunkDocs.map(d => d.page_content);
+      const metas = chunkDocs.map(d => d.metadata);
+
+      this.setIndexProgress(46, `Embedding ${texts.length} chunks…`, "running");
+
+      // 3. Compute embeddings & L2-normalize (46% → 88%)
+      const { vectors: rawVecs, embedMode, embedModel, dim } = await this.callNexaEmbeddings(
+        texts,
+        win,
+        null,
+        (done, total) => {
+          const pct = 46 + Math.round((done / Math.max(1, total)) * 42);
+          this.setIndexProgress(pct, `Embedding chunks (${done}/${total})…`, "running");
+        }
+      );
+
+      this.setIndexProgress(90, `Building FAISS index (${texts.length} vectors)…`, "running");
+      await new Promise(r => setTimeout(r, 0));
+
+      const ntotal = texts.length;
+      const flatVectors = this.l2NormalizeMatrix(rawVecs, dim);
+
+      // 4. Serialize FAISS IndexFlatIP binary and chunks metadata (90% → 95%)
+      const faissBinBytes = this.serializeFaissIndexFlatIP(flatVectors, ntotal, dim);
+
+      const docsSummary = docsSnapshot.map(d => ({
+        id: d.id,
+        title: d.title,
+        authors: d.authors,
+        firstAuthor: d.firstAuthor,
+        year: d.year,
+        display: d.display,
+        url: d.url || "#",
+        abstract: d.abstract || "",
+        hasPdf: Boolean(d.hasPdf || (d.fullText && d.fullText.length > 0))
+      }));
+
+      const createdAt = new Date().toISOString();
+      const chunksPayload = {
+        name: safeName,
+        createdAt,
+        dim,
+        ntotal,
+        paperCount: docsSummary.length,
+        chunkSize,
+        chunkOverlap,
+        embedMode,
+        embedModel,
+        docsSummary,
+        texts,
+        metas
+      };
+
+      this.setIndexProgress(96, `Saving "${safeName}" to disk…`, "running");
+
+      const binFileName    = safeName === "faiss_index" ? "faiss_index.bin" : `${safeName}.bin`;
+      const chunksFileName = safeName === "faiss_index" ? "chunks_data.pkl" : `${safeName}.pkl`;
+
+      const indexesDir = await this.getIndexesDir();
+      let binPath = binFileName;
+      let chunksPath = chunksFileName;
+
+      if (indexesDir) {
+        binPath = (typeof PathUtils !== "undefined" && PathUtils.join)
+          ? PathUtils.join(indexesDir, binFileName)
+          : `${indexesDir}/${binFileName}`;
+        chunksPath = (typeof PathUtils !== "undefined" && PathUtils.join)
+          ? PathUtils.join(indexesDir, chunksFileName)
+          : `${indexesDir}/${chunksFileName}`;
+
+        try {
+          if (typeof IOUtils !== "undefined" && IOUtils.write) {
+            await IOUtils.write(binPath, faissBinBytes);
+            await IOUtils.writeUTF8(chunksPath, JSON.stringify(chunksPayload));
+          } else if (Zotero.File?.putContentsAsync) {
+            await Zotero.File.putContentsAsync(Zotero.File.pathToFile(chunksPath), JSON.stringify(chunksPayload));
+          }
+        } catch (ioErr) {
+          Zotero.debug("[AcademicLens] Disk write warning for FAISS index: " + ioErr);
+        }
+      }
+
+      const indexEntry = {
+        name: safeName,
+        binPath,
+        chunksPath,
+        createdAt,
+        dim,
+        ntotal,
+        paperCount: docsSummary.length,
+        embedMode,
+        embedModel,
+        docsSummary,
+        texts,
+        metas,
+        vectors: flatVectors
+      };
+
+      this.savedIndexes.set(safeName, indexEntry);
+      this.activeIndexName = safeName;
+      this.saveSettings();
+
+      const doneMsg = `Saved "${safeName}" (${docsSummary.length} paper${docsSummary.length === 1 ? "" : "s"}, ${ntotal} chunks)`;
+      this.setIndexProgress(100, doneMsg, "complete");
+      this.hideIndexProgress(3500);
+
+      this.renderIndexDropdowns(
+        `Active index: ${safeName} (${docsSummary.length} paper${docsSummary.length === 1 ? "" : "s"}, ${ntotal} chunks)`,
+        "success"
+      );
+
+      Zotero.debug(`[AcademicLens] Built FAISS IndexFlatIP "${binFileName}" & "${chunksFileName}": ntotal=${ntotal}, dim=${dim}, mode=${embedMode}`);
+      return indexEntry;
+    } catch (err) {
+      Zotero.debug("[AcademicLens] createNewFaissIndex error: " + err);
+      this.setIndexProgress(100, `Failed to build index: ${err.message}`, "error");
+      this.hideIndexProgress(5000);
+      this.setIndexStatus(root, `Failed to build FAISS index: ${err.message}`, "error");
+      return null;
+    } finally {
+      if (createBtn) {
+        createBtn.style.opacity = "1";
+        createBtn.style.pointerEvents = "auto";
+      }
+    }
+  },
+
+  /**
+   * Scans <ZoteroDataDir>/academic-lens-indexes/ for saved chunks_data.pkl + faiss_index.bin (or *.pkl / *.chunks.json + *.bin).
+   */
+  async loadSavedIndexesFromDisk() {
+    try {
+      const indexesDir = await this.getIndexesDir();
+      if (!indexesDir) return;
+
+      let childPaths = [];
+      if (typeof IOUtils !== "undefined" && IOUtils.getChildren) {
+        childPaths = await IOUtils.getChildren(indexesDir);
+      } else if (Zotero.File?.pathToFile) {
+        const nsDir = Zotero.File.pathToFile(indexesDir);
+        if (nsDir && nsDir.exists() && nsDir.isDirectory()) {
+          const entries = nsDir.directoryEntries;
+          while (entries.hasMoreElements()) {
+            const f = entries.getNext().QueryInterface(Components.interfaces.nsIFile);
+            if (f && f.path) childPaths.push(f.path);
+          }
+        }
+      }
+
+      const freshMap = new Map();
+      for (const fullPath of childPaths) {
+        const pathStr = String(fullPath);
+        const isDefaultPkl = /[\\/]chunks_data\.pkl$/i.test(pathStr) || pathStr === "chunks_data.pkl";
+        const isCustomPkl  = !isDefaultPkl && /\.pkl$/i.test(pathStr);
+        const isLegacyJson = /\.chunks\.json$/i.test(pathStr);
+        if (!isDefaultPkl && !isCustomPkl && !isLegacyJson) continue;
+        try {
+          let rawJson = "";
+          if (typeof IOUtils !== "undefined" && IOUtils.readUTF8) {
+            rawJson = await IOUtils.readUTF8(fullPath);
+          } else if (Zotero.File?.getContentsAsync) {
+            rawJson = await Zotero.File.getContentsAsync(fullPath);
+          }
+          if (!rawJson) continue;
+
+          const data = JSON.parse(rawJson);
+          if (!data || !Array.isArray(data.texts) || !Array.isArray(data.metas)) continue;
+          const fileBase = pathStr.split(/[\\/]/).pop() || "";
+          const fileStem = fileBase.replace(/(\.chunks\.json|\.pkl)$/i, "");
+          const idxName = isDefaultPkl
+            ? (data.name || "faiss_index")
+            : (fileStem || data.name || "faiss_index");
+
+          const binPath = isDefaultPkl
+            ? ((typeof PathUtils !== "undefined" && PathUtils.join) ? PathUtils.join(indexesDir, "faiss_index.bin") : `${indexesDir}/faiss_index.bin`)
+            : (isCustomPkl ? pathStr.replace(/\.pkl$/i, ".bin") : pathStr.replace(/\.chunks\.json$/i, ".bin"));
+
+          const existing = this.savedIndexes.get(idxName);
+          let vectors = (existing && existing.createdAt === (data.createdAt || "") && existing.vectors)
+            ? existing.vectors
+            : null;
+          let dim = data.dim || 512;
+          let ntotal = data.ntotal || data.texts.length;
+
+          if (!vectors) {
+            try {
+              if (typeof IOUtils !== "undefined" && IOUtils.read && await IOUtils.exists(binPath)) {
+                const binBytes = await IOUtils.read(binPath);
+                const parsed = this.deserializeFaissIndexFlatIP(binBytes);
+                vectors = parsed.vectors;
+                dim = parsed.dim;
+                ntotal = parsed.ntotal;
+              }
+            } catch (binErr) {
+              Zotero.debug(`[AcademicLens] Could not read binary ${binPath}, will reconstruct vectors if needed: ${binErr}`);
+            }
+          }
+
+          freshMap.set(idxName, {
+            name: idxName,
+            binPath,
+            chunksPath: fullPath,
+            createdAt: data.createdAt || "",
+            dim,
+            ntotal,
+            paperCount: data.paperCount || (data.docsSummary ? data.docsSummary.length : 0),
+            embedMode: data.embedMode || "local",
+            embedModel: data.embedModel || "local-512",
+            docsSummary: data.docsSummary || [],
+            texts: data.texts,
+            metas: data.metas,
+            vectors
+          });
+        } catch (parseErr) {
+          Zotero.debug("[AcademicLens] Error loading index metadata " + fullPath + ": " + parseErr);
+        }
+      }
+
+      this.savedIndexes = freshMap;
+      if (this.activeIndexName && !this.savedIndexes.has(this.activeIndexName)) {
+        this.activeIndexName = "";
+      }
+    } catch (err) {
+      Zotero.debug("[AcademicLens] loadSavedIndexesFromDisk error: " + err);
+    }
+  },
+
+  async getOrLoadFaissIndex(indexName, win = null) {
+    if (!indexName) return null;
+    if (!this.savedIndexes.has(indexName)) {
+      await this.loadSavedIndexesFromDisk();
+    }
+    const entry = this.savedIndexes.get(indexName);
+    if (!entry) return null;
+
+    // Reload from binary .bin on disk first if vectors were cleared (e.g. after Restart Session)
+    if (!entry.vectors && entry.binPath) {
+      try {
+        if (typeof IOUtils !== "undefined" && IOUtils.read && await IOUtils.exists(entry.binPath)) {
+          const binBytes = await IOUtils.read(entry.binPath);
+          const parsed = this.deserializeFaissIndexFlatIP(binBytes);
+          entry.vectors = parsed.vectors;
+          entry.dim = parsed.dim;
+          entry.ntotal = parsed.ntotal;
+        }
+      } catch (binErr) {
+        Zotero.debug(`[AcademicLens] Binary reload fallback for "${indexName}": ${binErr}`);
+      }
+    }
+
+    if (!entry.vectors && Array.isArray(entry.texts) && entry.texts.length > 0) {
+      const { vectors: rawVecs, dim } = await this.callNexaEmbeddings(
+        entry.texts,
+        win,
+        entry.embedMode === "local" ? "local" : null
+      );
+      entry.dim = dim;
+      entry.ntotal = entry.texts.length;
+      entry.vectors = this.l2NormalizeMatrix(rawVecs, dim);
+    }
+    return entry;
+  },
+
+  assembleFaissContextFromHits(topHits, maxContextChars = null, maxSources = 3) {
+    const budget = maxContextChars || this.DEFAULT_MAX_CONTEXT_CHARS || 2000;
+    const sourceOrder = [];
+    const sourceMap = new Map(); // sourceKey -> { docEntry, chunks: [] }
+
+    for (const hit of (topHits || [])) {
+      const m = hit.metadata || {};
+      const sourceKey = String(m.docId || m.source || m.title || "unknown");
+      if (!sourceMap.has(sourceKey)) {
+        if (sourceOrder.length >= maxSources) continue;
+        sourceOrder.push(sourceKey);
+        sourceMap.set(sourceKey, {
+          docEntry: {
+            id: m.docId || null,
+            title: m.title || "Untitled",
+            authors: m.authors || m.firstAuthor || "Unknown",
+            firstAuthor: m.firstAuthor || "Unknown",
+            year: m.year || "n.d.",
+            display: m.display || `${m.firstAuthor || "Unknown"} (${m.year || "n.d."})`,
+            url: m.url || "#",
+            abstract: m.abstract || "",
+            hasPdf: Boolean(m.hasPdf),
+            fullText: ""
+          },
+          chunks: []
+        });
+      }
+      sourceMap.get(sourceKey).chunks.push(hit);
+    }
+
+    const queryDocs = sourceOrder.map(k => sourceMap.get(k).docEntry);
+
+    const contextParts = [];
+    let usedChars = 0;
+
+    for (let sIdx = 0; sIdx < sourceOrder.length; sIdx++) {
+      const key = sourceOrder[sIdx];
+      const group = sourceMap.get(key);
+      const doc = group.docEntry;
+      const citeNum = sIdx + 1;
+
+      const selectedChunkTexts = [];
+      const perSourceBudget = Math.max(350, Math.floor(budget / Math.max(1, sourceOrder.length)));
+      let sourceChars = 0;
+
+      for (const ch of group.chunks) {
+        const cleanChunk = this.stripBracketCitations(ch.page_content || "").trim();
+        if (!cleanChunk) continue;
+        if (sourceChars + cleanChunk.length > perSourceBudget && selectedChunkTexts.length > 0) {
+          break;
+        }
+        selectedChunkTexts.push(cleanChunk);
+        sourceChars += cleanChunk.length;
+      }
+
+      const bodyText = selectedChunkTexts.join("\n...\n");
+      const block = (
+        `--- START SOURCE [${citeNum}] ---\n` +
+        `Title: ${doc.title}\n` +
+        `Authors: ${doc.authors} (${doc.year})\n` +
+        `Retrieved FAISS Chunks:\n${bodyText}\n` +
+        `--- END SOURCE [${citeNum}] ---`
+      );
+
+      if (usedChars + block.length > budget + 200 && contextParts.length > 0) {
+        break;
+      }
+      contextParts.push(block);
+      usedChars += block.length;
+    }
+
+    return {
+      contextStr: contextParts.join("\n\n"),
+      queryDocs,
+      retrievedChunks: topHits || []
+    };
+  },
+
+  /**
+   * Port of _ServerEmbeddingRetriever.get_relevant_documents (app.py lines 328-338)
+   * and /chat retrieval assembly (app.py lines 586-612).
+   */
+  async retrieveFromFaissIndex(indexEntry, query, maxContextChars = null, win = null) {
+    if (!indexEntry || !Array.isArray(indexEntry.texts) || indexEntry.texts.length === 0) {
+      return { contextStr: "", queryDocs: [], retrievedChunks: [] };
+    }
+
+    const budget = maxContextChars || this.DEFAULT_MAX_CONTEXT_CHARS || 2000;
+    const dim = indexEntry.dim || 512;
+    const ntotal = indexEntry.ntotal || indexEntry.texts.length;
+
+    // 1. Embed query in the same embedding space as the index
+    let qVecResult = await this.callNexaEmbeddings(
+      [query],
+      win,
+      indexEntry.embedMode === "local" ? "local" : null
+    );
+    let qArr = qVecResult.vectors[0];
+    if (!qArr || qArr.length !== dim) {
+      qArr = this.computeLocalEmbeddings([query], dim)[0];
+    }
+
+    // L2-normalize query vector q
+    const q = new Float32Array(dim);
+    let qNormSq = 0;
+    for (let j = 0; j < dim; j++) {
+      const v = Number(qArr[j]) || 0;
+      qNormSq += v * v;
+    }
+    const qNorm = Math.sqrt(qNormSq) + 1e-8;
+    for (let j = 0; j < dim; j++) {
+      q[j] = (Number(qArr[j]) || 0) / qNorm;
+    }
+
+    // 2. FAISS IndexFlatIP inner-product search: D, I = self.index.search(q, k)
+    const scores = new Array(ntotal);
+    const vecs = indexEntry.vectors;
+    const hasVecs = Boolean(vecs && vecs.length >= ntotal * dim);
+    for (let i = 0; i < ntotal; i++) {
+      let dot = 0;
+      if (hasVecs) {
+        const offset = i * dim;
+        for (let j = 0; j < dim; j++) {
+          dot += vecs[offset + j] * q[j];
+        }
+      }
+      scores[i] = { idx: i, score: dot };
+    }
+
+    scores.sort((a, b) => b.score - a.score);
+
+    const kSearch = Math.min(this.DEFAULT_FAISS_K || 6, scores.length);
+    const topHits = scores.slice(0, kSearch).map(s => ({
+      page_content: indexEntry.texts[s.idx],
+      metadata: indexEntry.metas[s.idx] || {},
+      score: s.score
+    }));
+
+    return this.assembleFaissContextFromHits(topHits, budget, 3);
+  },
+
   async handleSend(win) {
     const panes = win.document.querySelectorAll("#academic-lens-pane-library, #academic-lens-pane-reader");
     let pane = Array.from(panes).find(p => p.style.display !== "none");
@@ -2021,7 +3532,9 @@ Zotero.AcademicLens = {
 
     textarea.value = "";
 
-    const isAutoSearch = (this.selectedDocuments.length === 0);
+    const selectedIndexName = pane.querySelector("#al-select-index")?.value || this.activeIndexName || "";
+    const useFaissIndex = Boolean(selectedIndexName);
+    const isAutoSearch  = (!useFaissIndex && this.selectedDocuments.length === 0);
 
     this.appendMessage(pane, "user", query, win);
 
@@ -2050,13 +3563,38 @@ Zotero.AcademicLens = {
     }
 
     let queryDocs = [];
+    let faissIndexEntry = null;
+    let initialFaissResult = null;
 
     try {
-      if (isAutoSearch) {
+      if (useFaissIndex) {
         if (contentEl) {
-          contentEl.textContent = "Searching your Zotero library for 2–5 relevant papers…";
+          contentEl.textContent = `Searching saved index "${selectedIndexName}"…`;
         }
-        queryDocs = await this.searchLibraryPapers(query, win, 2, 5);
+        faissIndexEntry = await this.getOrLoadFaissIndex(selectedIndexName, win);
+        if (!faissIndexEntry) {
+          assistantMsgEl?.querySelector(".book")?.remove();
+          contentEl?.classList.remove("al-streaming-cursor");
+          if (contentEl) {
+            contentEl.textContent = `Saved index "${selectedIndexName}" could not be loaded. Please select another index or create a new one.`;
+          }
+          return;
+        }
+        initialFaissResult = await this.retrieveFromFaissIndex(
+          faissIndexEntry,
+          query,
+          this.DEFAULT_MAX_CONTEXT_CHARS,
+          win
+        );
+        queryDocs = initialFaissResult.queryDocs;
+        if (contentEl) {
+          contentEl.textContent = "";
+        }
+      } else if (isAutoSearch) {
+        if (contentEl) {
+          contentEl.textContent = "Fast-searching library for relevant papers…";
+        }
+        queryDocs = await this.searchLibraryPapers(query, win, 1, 3);
         if (!queryDocs || queryDocs.length === 0) {
           assistantMsgEl?.querySelector(".book")?.remove();
           contentEl?.classList.remove("al-streaming-cursor");
@@ -2086,16 +3624,29 @@ Zotero.AcademicLens = {
         this.renderDocumentChips(win);
       }
 
-      const hasPdfText = !this.abstractOnly && queryDocs.some(d => d.fullText && d.fullText.trim().length > 0);
-      const buildMessagesWithBudget = (charBudget, historyTurns, forceAbstractOnly = false) => {
-        const prevAbsOnly = this.abstractOnly;
-        if (forceAbstractOnly) this.abstractOnly = true;
-        const ctxStr = this.buildContext(queryDocs, query, charBudget);
-        this.abstractOnly = prevAbsOnly;
+      const hasPdfText = useFaissIndex || (!this.abstractOnly && queryDocs.some(d => d.fullText && d.fullText.trim().length > 0));
+      const buildMessagesWithBudget = async (charBudget, historyTurns, forceAbstractOnly = false) => {
+        let ctxStr = "";
+        if (useFaissIndex && initialFaissResult) {
+          if (charBudget === this.DEFAULT_MAX_CONTEXT_CHARS) {
+            ctxStr = initialFaissResult.contextStr;
+          } else {
+            const reassembled = this.assembleFaissContextFromHits(initialFaissResult.retrievedChunks, charBudget, 3);
+            ctxStr = reassembled.contextStr;
+            if (reassembled.queryDocs.length > 0) {
+              queryDocs = reassembled.queryDocs;
+            }
+          }
+        } else {
+          const prevAbsOnly = this.abstractOnly;
+          if (forceAbstractOnly) this.abstractOnly = true;
+          ctxStr = this.buildContext(queryDocs, query, charBudget);
+          this.abstractOnly = prevAbsOnly;
+        }
 
         const sysPrompt = (
           "You are a research assistant. Use ONLY the provided context to answer in concise bullet points.\n" +
-          "At the end of EVERY bullet point, cite the source using double brackets, e.g., [[1]].\n" +
+          "At the end of EVERY bullet point, cite the source using single brackets, e.g., [1].\n" +
           "Be extremely brief to ensure rapid delivery.\n\n" +
           `<context>\n${ctxStr}\n</context>`
         );
@@ -2103,7 +3654,7 @@ Zotero.AcademicLens = {
         const recentHistory = historyTurns > 0
           ? this.chatHistory.slice(-historyTurns).map(h => ({
               role: h.role,
-              content: String(h.content || "").slice(0, 500)
+              content: String(h.content || "").slice(0, 250)
             }))
           : [];
 
@@ -2127,37 +3678,38 @@ Zotero.AcademicLens = {
             "Authorization": "Bearer ollama"
           },
           body: JSON.stringify({
-            model:      this.modelName,
-            messages:   messagesPayload,
-            stream:     true,
-            max_tokens: maxTok
+            model:       this.modelName,
+            messages:    messagesPayload,
+            stream:      true,
+            max_tokens:  maxTok,
+            temperature: 0.2
           }),
           signal: this.abortController.signal
         });
       };
 
-      const initialMaxTokens = hasPdfText ? Math.min(this.maxTokens, 512) : this.maxTokens;
-      const initialHistory   = hasPdfText ? 2 : 4;
+      const initialMaxTokens = hasPdfText ? Math.min(this.maxTokens, 384) : Math.min(this.maxTokens, 512);
+      const initialHistory   = 2;
       let resp = await attemptRequest(
-        buildMessagesWithBudget(this.DEFAULT_MAX_CONTEXT_CHARS, initialHistory, false),
+        await buildMessagesWithBudget(this.DEFAULT_MAX_CONTEXT_CHARS, initialHistory, false),
         initialMaxTokens
       );
 
       // If llama-server returns HTTP 400 (e.g. exceed_context_size_error on 2048-token ctx),
       // automatically retry with a tighter context budget so the user's question succeeds.
       if (resp.status === 400) {
-        Zotero.debug("[AcademicLens] HTTP 400 on initial request; retrying with compact context budget (1500 chars)...");
+        Zotero.debug("[AcademicLens] HTTP 400 on initial request; retrying with compact context budget (1200 chars)...");
         resp = await attemptRequest(
-          buildMessagesWithBudget(1500, 0, false),
-          400
+          await buildMessagesWithBudget(1200, 0, false),
+          320
         );
       }
 
       if (resp.status === 400 && hasPdfText) {
         Zotero.debug("[AcademicLens] HTTP 400 persisted; falling back to abstract-only context...");
         resp = await attemptRequest(
-          buildMessagesWithBudget(1500, 0, true),
-          400
+          await buildMessagesWithBudget(1200, 0, true),
+          320
         );
       }
 
@@ -2255,6 +3807,7 @@ Zotero.AcademicLens = {
     }
     let text = this.cleanResponseTags(rawText);
     text = this.formatBulletPoints(text);
+    text = text.replace(/\[\[(\d+)\]\]/g, "[$1]");
     contentEl.textContent = text;
   },
 
@@ -2265,17 +3818,18 @@ Zotero.AcademicLens = {
 
     let cleaned      = this.cleanResponseTags(fullResponse);
     cleaned          = this.formatBulletPoints(cleaned);
+    cleaned          = cleaned.replace(/\[\[(\d+)\]\]/g, "[$1]");
 
     const docsToUse = (sourceDocs && sourceDocs.length > 0) ? sourceDocs : this.selectedDocuments;
 
-    // Replace [[n]] with inline citation spans
+    // Replace [n] (or [[n]]) with inline citation spans
     const docMap = {};
     docsToUse.forEach((d, i) => { docMap[i + 1] = d.display; });
 
     let html = this.escapeHtml(cleaned);
-    html = html.replace(/\[\[(\d+)\]\]/g, (_, n) => {
+    html = html.replace(/\[\[?(\d+)\]?\]/g, (_, n) => {
       const label = docMap[n] || `Source ${n}`;
-      return `<span class="al-citation-tag" title="Source ${n}">(${label})</span>`;
+      return `<span class="al-citation-tag" title="Source [${n}]">[${n}] ${label}</span>`;
     });
 
     contentEl.innerHTML = html;
@@ -2298,7 +3852,7 @@ Zotero.AcademicLens = {
         const tag = docToUse.createElement("span");
         tag.className = "al-source-tag academic";
         tag.title = `${d.title} (${d.authors})`;
-        tag.textContent = `[[${i + 1}]] ${d.display}`;
+        tag.textContent = `[${i + 1}] ${d.display}`;
         tag.addEventListener("click", () => {
           try {
             if (win && win.ZoteroPane && d.id) {
@@ -2402,15 +3956,10 @@ Zotero.AcademicLens = {
   ============================================================ */
 
   setPausedState(root) {
-    const dot = root.querySelector("#al-cfg-status-dot");
     const statusText = root.querySelector("#al-cfg-status-text");
     const badge = root.querySelector("#al-cfg-conn-badge");
     const warning = root.querySelector("#al-cfg-warning");
 
-    if (dot) {
-      dot.className = "al-status-dot paused";
-      dot.title = "Connection paused";
-    }
     if (statusText) {
       statusText.className = "al-cfg-status-text paused";
       statusText.textContent = "Paused";
@@ -2428,7 +3977,6 @@ Zotero.AcademicLens = {
       return;
     }
 
-    const dot = root.querySelector("#al-cfg-status-dot");
     const statusText = root.querySelector("#al-cfg-status-text");
     const badge = root.querySelector("#al-cfg-conn-badge");
     const warning = root.querySelector("#al-cfg-warning");
@@ -2441,10 +3989,6 @@ Zotero.AcademicLens = {
     const testUrl = (rawEp || this.DEFAULT_ENDPOINT).replace(/\/+$/, "");
     const targetModel = (modelInput && typeof modelInput.value === "string" && modelInput.value.trim() ? modelInput.value.trim() : (this.modelName || ""));
 
-    if (dot) {
-      dot.className = "al-status-dot checking";
-      dot.title = "Checking endpoint…";
-    }
     if (statusText) {
       statusText.className = "al-cfg-status-text checking";
       statusText.textContent = "Checking…";
@@ -2497,10 +4041,6 @@ Zotero.AcademicLens = {
       const hasFuzzyModel = targetModel && availableModels.some(m => m.toLowerCase().includes(targetModel.toLowerCase()) || targetModel.toLowerCase().includes(m.toLowerCase()));
 
       if (hasExactModel || hasFuzzyModel) {
-        if (dot) {
-          dot.className = "al-status-dot connected";
-          dot.title = `Online (${targetModel})`;
-        }
         if (statusText) {
           statusText.className = "al-cfg-status-text connected";
           statusText.textContent = "Online";
@@ -2512,10 +4052,6 @@ Zotero.AcademicLens = {
         if (warning) warning.classList.remove("visible");
       } else if (availableModels.length > 0) {
         // Endpoint is alive, but requested model is NOT hosted
-        if (dot) {
-          dot.className = "al-status-dot model-missing";
-          dot.title = `Model "${targetModel}" not found`;
-        }
         if (statusText) {
           statusText.className = "al-cfg-status-text model-missing";
           statusText.textContent = "Model Missing";
@@ -2531,10 +4067,6 @@ Zotero.AcademicLens = {
         }
       } else {
         // Endpoint online but no models loaded
-        if (dot) {
-          dot.className = "al-status-dot model-missing";
-          dot.title = "Endpoint online, no models";
-        }
         if (statusText) {
           statusText.className = "al-cfg-status-text model-missing";
           statusText.textContent = "No Models";
@@ -2549,10 +4081,6 @@ Zotero.AcademicLens = {
         }
       }
     } catch (e) {
-      if (dot) {
-        dot.className = "al-status-dot disconnected";
-        dot.title = `Offline: ${e.message}`;
-      }
       if (statusText) {
         statusText.className = "al-cfg-status-text disconnected";
         statusText.textContent = "Offline";
@@ -2681,6 +4209,7 @@ Zotero.AcademicLens = {
       const model = Zotero.Prefs.get("extensions.academic-lens.model");
       const tok   = Zotero.Prefs.get("extensions.academic-lens.maxTokens");
       const absOnly = Zotero.Prefs.get("extensions.academic-lens.abstractOnly");
+      const activeIdx = Zotero.Prefs.get("extensions.academic-lens.activeIndexName");
       if (ep)    this.endpoint   = ep;
       else if (!this.endpoint) this.endpoint = this.DEFAULT_ENDPOINT;
       if (model) this.modelName  = model;
@@ -2688,15 +4217,17 @@ Zotero.AcademicLens = {
       if (tok)   this.maxTokens  = parseInt(tok, 10) || this.DEFAULT_MAX_TOKENS;
       else if (!this.maxTokens) this.maxTokens = this.DEFAULT_MAX_TOKENS;
       if (typeof absOnly === "boolean") this.abstractOnly = absOnly;
+      if (typeof activeIdx === "string") this.activeIndexName = activeIdx;
     } catch (_) {}
   },
 
   saveSettings() {
     try {
-      Zotero.Prefs.set("extensions.academic-lens.endpoint",     this.endpoint);
-      Zotero.Prefs.set("extensions.academic-lens.model",        this.modelName);
-      Zotero.Prefs.set("extensions.academic-lens.maxTokens",    String(this.maxTokens));
-      Zotero.Prefs.set("extensions.academic-lens.abstractOnly", Boolean(this.abstractOnly));
+      Zotero.Prefs.set("extensions.academic-lens.endpoint",        this.endpoint);
+      Zotero.Prefs.set("extensions.academic-lens.model",           this.modelName);
+      Zotero.Prefs.set("extensions.academic-lens.maxTokens",       String(this.maxTokens));
+      Zotero.Prefs.set("extensions.academic-lens.abstractOnly",    Boolean(this.abstractOnly));
+      Zotero.Prefs.set("extensions.academic-lens.activeIndexName", String(this.activeIndexName || ""));
       Zotero.debug("[AcademicLens] Settings saved: " + this.endpoint + " / " + this.modelName);
     } catch (_) {}
   },
