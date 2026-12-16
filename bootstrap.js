@@ -2,10 +2,34 @@
 
 var chromeHandle;
 
+function resolveZotero() {
+  if (typeof Zotero !== "undefined" && Zotero) {
+    return Zotero;
+  }
+  try {
+    if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.importESModule === "function") {
+      const mod = ChromeUtils.importESModule("chrome://zotero/content/zotero.mjs");
+      if (mod && mod.Zotero) return mod.Zotero;
+    }
+  } catch (_) {}
+  try {
+    if (typeof Components !== "undefined" && Components.classes && Components.classes["@zotero.org/Zotero;1"]) {
+      return Components.classes["@zotero.org/Zotero;1"]
+        .getService(Components.interfaces.nsISupports)
+        .wrappedJSObject;
+    }
+  } catch (_) {}
+  return null;
+}
+
 function install(data, reason) {}
 
 async function startup({ id, version, resourceURI, rootURI }, reason) {
-  await Zotero.initializationPromise;
+  const zotero = resolveZotero();
+  if (!zotero) {
+    throw new Error("[AcademicLens] Unable to resolve Zotero runtime");
+  }
+  await zotero.initializationPromise;
 
   if (!rootURI) {
     rootURI = resourceURI.spec;
@@ -24,6 +48,7 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
 
   const ctx = {
     rootURI,
+    Zotero: zotero,
   };
   ctx._globalThis = ctx;
 
@@ -33,56 +58,54 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
   );
 
   try {
-    await Zotero.AcademicLens?.onStartup?.({ id, version, rootURI });
+    await zotero.AcademicLens?.onStartup?.({ id, version, rootURI });
   } catch (error) {
-    Zotero.logError(error);
+    zotero.logError(error);
   }
 
   // Initialize for all already-opened windows
-  const windows = Zotero.getMainWindows ? Zotero.getMainWindows() : [];
+  const windows = zotero.getMainWindows ? zotero.getMainWindows() : [];
   if (windows.length > 0) {
     for (const win of windows) {
       try {
-        await Zotero.AcademicLens?.onMainWindowLoad?.(win);
+        await zotero.AcademicLens?.onMainWindowLoad?.(win);
       } catch (err) {
-        Zotero.logError(err);
+        zotero.logError(err);
       }
     }
-  } else if (typeof Zotero.getMainWindow === "function" && Zotero.getMainWindow()) {
+  } else if (typeof zotero.getMainWindow === "function" && zotero.getMainWindow()) {
     try {
-      await Zotero.AcademicLens?.onMainWindowLoad?.(Zotero.getMainWindow());
+      await zotero.AcademicLens?.onMainWindowLoad?.(zotero.getMainWindow());
     } catch (err) {
-      Zotero.logError(err);
+      zotero.logError(err);
     }
   }
 }
 
 async function onMainWindowLoad({ window }, reason) {
+  const zotero = resolveZotero();
   try {
-    await Zotero.AcademicLens?.onMainWindowLoad?.(window);
+    await zotero?.AcademicLens?.onMainWindowLoad?.(window);
   } catch (error) {
-    Zotero.logError(error);
+    zotero?.logError?.(error);
   }
 }
 
 async function onMainWindowUnload({ window }, reason) {
+  const zotero = resolveZotero();
   try {
-    await Zotero.AcademicLens?.onMainWindowUnload?.(window);
+    await zotero?.AcademicLens?.onMainWindowUnload?.(window);
   } catch (error) {
-    Zotero.logError(error);
+    zotero?.logError?.(error);
   }
 }
 
 async function shutdown({ id, version, resourceURI, rootURI }, reason) {
-  if (typeof Zotero === "undefined") {
-    Zotero = Components.classes["@zotero.org/Zotero;1"].getService(
-      Components.interfaces.nsISupports,
-    ).wrappedJSObject;
-  }
+  const zotero = resolveZotero();
   try {
-    await Zotero.AcademicLens?.onShutdown?.();
+    await zotero?.AcademicLens?.onShutdown?.();
   } catch (err) {
-    Zotero.logError(err);
+    zotero?.logError?.(err);
   } finally {
     if (chromeHandle) {
       try {
@@ -91,7 +114,9 @@ async function shutdown({ id, version, resourceURI, rootURI }, reason) {
       } catch (_) {}
     }
     try {
-      delete Zotero.AcademicLens;
+      if (zotero && zotero.AcademicLens) {
+        delete zotero.AcademicLens;
+      }
     } catch (_) {}
   }
 }

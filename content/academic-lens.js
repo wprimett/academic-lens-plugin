@@ -14,10 +14,25 @@
 
 /* eslint-disable no-undef */
 
-if (typeof Zotero === "undefined") {
-  Zotero = Components.classes["@zotero.org/Zotero;1"].getService(
-    Components.interfaces.nsISupports
-  ).wrappedJSObject;
+if (typeof Zotero === "undefined" || !Zotero) {
+  let _resolvedZotero = null;
+  try {
+    if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.importESModule === "function") {
+      _resolvedZotero = ChromeUtils.importESModule("chrome://zotero/content/zotero.mjs")?.Zotero || null;
+    }
+  } catch (_) {}
+  if (!_resolvedZotero) {
+    try {
+      if (typeof Components !== "undefined" && Components.classes && Components.classes["@zotero.org/Zotero;1"]) {
+        _resolvedZotero = Components.classes["@zotero.org/Zotero;1"].getService(
+          Components.interfaces.nsISupports
+        ).wrappedJSObject;
+      }
+    } catch (_) {}
+  }
+  if (_resolvedZotero) {
+    Zotero = _resolvedZotero;
+  }
 }
 
 Zotero.AcademicLens = {
@@ -39,12 +54,15 @@ Zotero.AcademicLens = {
   abstractOnly: false,
 
   // State
-  addonVersion: "1.2.0-alpha",
+  addonVersion: "1.3.0-alpha",
+  ENDPOINT_POLL_INTERVAL_MS: 5000,
   rootURI: null,
   windows: new Map(),      // win → { isOpen: boolean, isMaximized: boolean }
   selectedDocuments: [],   // [{ id, title, authors, year, abstract, url, display, hasPdf, isExtracting, fullText, txtPath }]
   savedIndexes: new Map(), // name → { name, binPath, chunksPath, dim, ntotal, paperCount, docsSummary, embedMode, embedModel, createdAt, texts, metas, vectors }
-  activeIndexName: "",     // selected FAISS index name for next prompt
+  activeIndexName: "",     // selected FAISS index name for next prompt ("" = No index)
+  sessionId: "",           // unique session identifier for JSON export/import
+  sessionLogs: [],         // [{ type: "chat", session_id, msg_id, timestamp, query, response, sources }]
   chatHistory: [],         // [{ role, content }]
   abortController: null,
   isGenerating: false,
@@ -53,6 +71,9 @@ Zotero.AcademicLens = {
   _prefObservers: [],
   _settingsWindow: null,
   _indexProgressTimer: null,
+  _endpointPollTimers: new Map(), // win → intervalId
+  _endpointCheckInFlight: false,
+  _lastEndpointOnline: null,
   _librarySearchCache: null,
   _embedEndpointFailed: new Set(),
 
@@ -63,6 +84,9 @@ Zotero.AcademicLens = {
   async onStartup({ id, version, rootURI }) {
     this.rootURI = rootURI;
     if (version) this.addonVersion = version;
+    this.activeIndexName = ""; // Default to "No index" on startup
+    this.sessionId = this.generateSessionId();
+    this.sessionLogs = [];
     this.loadSettings();
     this.registerGlobalStylesheet();
     this.registerPreferencesPane(id, rootURI);
@@ -73,6 +97,7 @@ Zotero.AcademicLens = {
   },
 
   async onShutdown() {
+    this.stopAllEndpointPolling();
     this.unregisterPrefObservers();
     this.unregisterTabObserver();
     this.unregisterGlobalStylesheet();
@@ -164,13 +189,14 @@ Zotero.AcademicLens = {
       }
     };
 
-    step("addToolbarButton",    () => this.addToolbarButton(win));
-    step("addToolsMenuItem",    () => this.addToolsMenuItem(win));
-    step("addContextMenuItems", () => this.addContextMenuItems(win));
-    step("setupSidebar",        () => this.setupSidebar(win));
+    step("addToolbarButton",     () => this.addToolbarButton(win));
+    step("addToolsMenuItem",     () => this.addToolsMenuItem(win));
+    step("addContextMenuItems",  () => this.addContextMenuItems(win));
+    step("setupSidebar",         () => this.setupSidebar(win));
+    step("startEndpointPolling", () => this.startEndpointPolling(win));
 
     // Open automatically so user sees the panel right away
-    step("toggleSidebar",       () => this.toggleSidebar(win, true));
+    step("toggleSidebar",        () => this.toggleSidebar(win, true));
     // Zotero may restore a persisted collapsed item pane after load; re-open once settled
     win.setTimeout(() => step("toggleSidebar(delayed)", () => this.toggleSidebar(win, true)), 1500);
   },
@@ -183,6 +209,7 @@ Zotero.AcademicLens = {
   cleanupWindow(win) {
     if (!win || !win.document) return;
     try {
+      this.stopEndpointPolling(win);
       this.applyMaximizeState(win, false);
       this.unobserveItemPane(win);
       win.document.getElementById("zotero-academic-lens-tb-toggle")?.remove();
@@ -304,6 +331,7 @@ Zotero.AcademicLens = {
     const miPrefs = win.document.createXULElement("menuitem");
     miPrefs.setAttribute("id", "menu-academic-lens-prefs");
     miPrefs.setAttribute("label", "Academic Lens Settings…");
+    miPrefs.label = "Academic Lens Settings…";
     miPrefs.setAttribute("class", "menuitem-iconic");
     miPrefs.addEventListener("command", () => this.openSettingsWindow(win));
     toolsPopup.appendChild(miPrefs);
@@ -317,6 +345,7 @@ Zotero.AcademicLens = {
         const mi = win.document.createXULElement("menuitem");
         mi.setAttribute("id", "context-academic-lens-add");
         mi.setAttribute("label", "Ask Academic Lens About Selected Item(s)");
+        mi.label = "Ask Academic Lens About Selected Item(s)";
         mi.addEventListener("command", async () => {
           const selected = win.ZoteroPane?.getSelectedItems();
           if (selected && selected.length > 0) {
@@ -331,6 +360,7 @@ Zotero.AcademicLens = {
         const miIdx = win.document.createXULElement("menuitem");
         miIdx.setAttribute("id", "context-academic-lens-index-items");
         miIdx.setAttribute("label", "Create Academic Lens FAISS Index from Selected Item(s)");
+        miIdx.label = "Create Academic Lens FAISS Index from Selected Item(s)";
         miIdx.addEventListener("command", async () => {
           const selected = win.ZoteroPane?.getSelectedItems();
           if (selected && selected.length > 0) {
@@ -351,6 +381,7 @@ Zotero.AcademicLens = {
         const miColIdx = win.document.createXULElement("menuitem");
         miColIdx.setAttribute("id", "context-academic-lens-index-collection");
         miColIdx.setAttribute("label", "Create Academic Lens FAISS Index from Collection");
+        miColIdx.label = "Create Academic Lens FAISS Index from Collection";
         miColIdx.addEventListener("command", async () => {
           const cols = this.getSelectedCollectionsFromPane(win);
           if (cols.length > 0) {
@@ -365,6 +396,7 @@ Zotero.AcademicLens = {
         const miColAdd = win.document.createXULElement("menuitem");
         miColAdd.setAttribute("id", "context-academic-lens-add-collection");
         miColAdd.setAttribute("label", "Ask Academic Lens About Collection");
+        miColAdd.label = "Ask Academic Lens About Collection";
         miColAdd.addEventListener("command", async () => {
           const cols = this.getSelectedCollectionsFromPane(win);
           if (cols.length > 0) {
@@ -382,11 +414,12 @@ Zotero.AcademicLens = {
 
   /**
    * Reads selected Zotero.Collection objects from ZoteroPane / collectionsView
-   * (compatible across Zotero 7 collection tree APIs).
+   * (compatible across Zotero 7–10 collection tree APIs).
    */
   getSelectedCollectionsFromPane(win) {
     const zp = win?.ZoteroPane;
     if (!zp) return [];
+    // Zotero 10+ & Zotero 7–9 plural getters (safe under multi-collection selection)
     try {
       if (typeof zp.getSelectedCollections === "function") {
         const cols = zp.getSelectedCollections();
@@ -400,19 +433,33 @@ Zotero.AcademicLens = {
       }
     } catch (_) {}
     try {
-      if (typeof zp.getSelectedCollection === "function") {
-        const col = zp.getSelectedCollection();
-        if (col) return [col];
+      if (typeof zp.getCollectionTreeRows === "function") {
+        const rows = zp.getCollectionTreeRows() || [];
+        const cols = rows
+          .filter(r => r && r.ref && (typeof r.isCollection !== "function" || r.isCollection()))
+          .map(r => r.ref);
+        if (cols.length > 0) return cols;
       }
     } catch (_) {}
-    try {
-      if (typeof zp.getCollectionTreeRow === "function") {
-        const row = zp.getCollectionTreeRow();
-        if (row && row.ref && (typeof row.isCollection !== "function" || row.isCollection())) {
-          return [row.ref];
+    // Legacy Zotero 7–9 singular getters (skip when Zotero 10 plural APIs exist, since singular getters throw in Zotero 10)
+    if (typeof zp.getSelectedCollections !== "function") {
+      try {
+        if (typeof zp.getSelectedCollection === "function") {
+          const col = zp.getSelectedCollection();
+          if (col) return [col];
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
+    if (typeof zp.getCollectionTreeRows !== "function") {
+      try {
+        if (typeof zp.getCollectionTreeRow === "function") {
+          const row = zp.getCollectionTreeRow();
+          if (row && row.ref && (typeof row.isCollection !== "function" || row.isCollection())) {
+            return [row.ref];
+          }
+        }
+      } catch (_) {}
+    }
     return [];
   },
 
@@ -628,12 +675,21 @@ Zotero.AcademicLens = {
           </div>
         </div>
 
-        <div class="al-index-status" id="al-index-status-top" style="display:none;font-size:10.5px;line-height:1.35;color:#ffffff;padding:4px 8px;background:#24242b;border:1px solid #3a3a44;border-radius:4px;"></div>
-
         <div class="al-drop-zone" id="al-drop-zone">
           Drag papers, a Collection, or a Sub-Collection here (or right-click to build FAISS index)
         </div>
         <div class="al-doc-list" id="al-doc-list"></div>
+      </div>
+
+      <!-- ── Expanded Saved Index Contents Panel (separate from Selected Sources) ── -->
+      <div class="al-index-contents-panel" id="al-index-contents-panel" style="display:none;flex-direction:column;gap:6px;padding:8px 14px;background:#1a1a21;border-bottom:1px solid #2c2c34;flex-shrink:0;max-height:215px;overflow:hidden;box-sizing:border-box;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span id="al-index-contents-title" style="font-size:11px;font-weight:600;color:#7bc09d;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Index Contents</span>
+          <span id="al-btn-close-index-contents" role="button" tabindex="0" title="Close index contents" aria-label="Close index contents"
+            style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:4px;background:#32323a;border:1px solid #484854;color:#ffffff;font-size:11px;cursor:pointer;user-select:none;flex-shrink:0;">✕</span>
+        </div>
+        <div id="al-index-contents-meta" style="font-size:10px;color:#9a9aaa;"></div>
+        <div id="al-index-contents-list" style="display:flex;flex-direction:column;gap:4px;overflow-y:auto;max-height:140px;padding-right:2px;"></div>
       </div>
 
       <div class="al-messages-area" id="al-messages-area">
@@ -650,34 +706,37 @@ Zotero.AcademicLens = {
       </div>
 
       <div class="al-composer-area">
-        <!-- ── Text Input + Saved Index Selector Row ─────────────── -->
-        <div class="al-composer-input-row" id="al-composer-input-row" style="display:flex;align-items:stretch;gap:8px;width:100%;box-sizing:border-box;">
-          <textarea class="al-textarea" id="al-input-query" placeholder="Ask about selected papers, or enter keywords for fast library search… (Enter to send)" rows="2"></textarea>
-          <div class="al-index-picker" id="al-index-picker" style="display:flex;flex-direction:column;justify-content:space-between;gap:4px;width:124px;flex-shrink:0;padding:5px 7px;background:#222229;border:1px solid #3a3a44;border-radius:5px;box-sizing:border-box;">
-            <div class="al-index-picker-header" style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
-              <span class="al-index-picker-label" style="font-size:10px;font-weight:500;color:#c6c6d2;white-space:nowrap;">Saved Index</span>
-              <span class="al-index-state-pill inactive" id="al-index-state-pill" title="No saved index active">Off</span>
-            </div>
-            <select class="al-index-select" id="al-select-index"
-              style="display:block;width:100%;min-width:0;min-height:26px;height:26px;background:#32323a;border:1px solid #484854;color:#ffffff;padding:2px 6px;border-radius:4px;font-size:11px;font-family:inherit;box-sizing:border-box;cursor:pointer;"
-              title="Select a saved FAISS index to activate or reactivate for queries">
-              <option value="">None (Auto)</option>
-            </select>
+        <!-- ── Active Index Custom Dropdown (Pure HTML, Zotero-safe) ── -->
+        <div class="al-index-dropdown-wrap" id="al-index-dropdown-wrap" style="position:relative;width:100%;box-sizing:border-box;">
+          <div class="al-index-dropdown-trigger" id="al-index-dropdown-trigger" role="button" tabindex="0" aria-haspopup="listbox" aria-expanded="false"
+            style="display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:5px 9px;background:#24242b;border:1px solid #3a3a44;border-radius:5px;cursor:pointer;user-select:none;box-sizing:border-box;"
+            title="Click to select a previously built index or No index. Right-click to expand index contents.">
+            <span class="al-index-dropdown-text" id="al-index-dropdown-text" style="font-size:11px;font-weight:500;color:#7bc09d;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Active Index: No index</span>
+            <span class="al-index-dropdown-caret" id="al-index-dropdown-caret" aria-hidden="true" style="font-size:10px;color:#c6c6d2;flex-shrink:0;">▾</span>
           </div>
+          <div class="al-index-dropdown-menu" id="al-index-dropdown-menu" role="listbox"
+            style="display:none;flex-direction:column;gap:2px;position:absolute;left:0;right:0;bottom:calc(100% + 4px);z-index:9999;max-height:200px;overflow-y:auto;background:#1e1e25;border:1px solid #484854;border-radius:5px;box-shadow:0 6px 18px rgba(0,0,0,0.55);padding:4px;box-sizing:border-box;"></div>
         </div>
-        <div class="al-index-status" id="al-index-status" style="display:none;font-size:10.5px;line-height:1.35;color:#ffffff;"></div>
+        <textarea class="al-textarea" id="al-input-query" placeholder="Ask about selected papers, or enter keywords for fast library search… (Enter to send)" rows="2"></textarea>
         <div class="al-composer-actions">
           <div class="al-action-group">
-            <button class="al-btn al-btn-secondary" id="al-btn-clear-chat">Clear</button>
+            <button class="al-btn al-btn-secondary" id="al-btn-clear-chat" title="Clear conversation">Clear</button>
+            <button class="al-btn al-btn-secondary" id="al-btn-save-session" title="Export chat session and sources as JSON">Save Session</button>
+            <button class="al-btn al-btn-secondary" id="al-btn-load-session" title="Import a previously saved JSON session">Load Session</button>
           </div>
           <div class="al-action-group">
             <button id="send-btn" title="Send question (Enter)">Send</button>
           </div>
         </div>
+        <div class="al-index-status" id="al-composer-status" style="display:none;font-size:10.5px;line-height:1.35;color:#d4d4dc;"></div>
         <div class="al-disclaimer" style="font-size:10px;line-height:1.4;color:#8e8e9a;margin-top:2px;">
           Outputs may be incomplete, inaccurate, or reproduce material from your sources. Verify outputs against the cited source before relying on or sharing them. Citations do not grant permission to reuse copyrighted material. You remain responsible for complying with copyright, database-right, confidentiality, privacy, contractual, and professional obligations.
         </div>
       </div>
+
+      <!-- ── Custom Right-Click Context Menu for Saved Indexes ─── -->
+      <div class="al-index-context-menu" id="al-index-context-menu" role="menu"
+        style="display:none;position:fixed;z-index:100000;min-width:175px;padding:4px;background:#1e1e25;border:1px solid #484854;border-radius:5px;box-shadow:0 8px 22px rgba(0,0,0,0.55);box-sizing:border-box;"></div>
     `;
   },
 
@@ -904,23 +963,101 @@ Zotero.AcademicLens = {
       }
     });
 
-    // FAISS Index selection & creation (select to activate or reactivate any saved index)
-    const indexSelect    = root.querySelector("#al-select-index");
-    const createIndexBtn = root.querySelector("#al-btn-create-index");
+    // FAISS Index custom dropdown, right-click context menu & creation
+    const dropdownWrap       = root.querySelector("#al-index-dropdown-wrap");
+    const dropdownTrigger    = root.querySelector("#al-index-dropdown-trigger");
+    const dropdownMenu       = root.querySelector("#al-index-dropdown-menu");
+    const dropdownCaret      = root.querySelector("#al-index-dropdown-caret");
+    const contextMenu        = root.querySelector("#al-index-context-menu");
+    const closeContentsBtn   = root.querySelector("#al-btn-close-index-contents");
+    const createIndexBtn     = root.querySelector("#al-btn-create-index");
 
-    indexSelect?.addEventListener("focus", async () => {
-      try {
-        const prevKeys = Array.from(this.savedIndexes.keys()).sort().join("|");
-        await this.loadSavedIndexesFromDisk();
-        const nextKeys = Array.from(this.savedIndexes.keys()).sort().join("|");
-        if (prevKeys !== nextKeys) {
-          this.renderIndexDropdowns();
-        }
-      } catch (_) {}
+    const setIndexMenuOpen = (open) => {
+      if (!dropdownMenu || !dropdownTrigger) return;
+      const isOpen = Boolean(open);
+      dropdownMenu.classList.toggle("open", isOpen);
+      dropdownMenu.style.display = isOpen ? "flex" : "none";
+      dropdownTrigger.classList.toggle("open", isOpen);
+      dropdownTrigger.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      if (dropdownCaret) dropdownCaret.textContent = isOpen ? "▴" : "▾";
+    };
+
+    const toggleIndexMenu = async (e) => {
+      if (e) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      this.hideIndexContextMenu(root);
+      if (!dropdownMenu) return;
+      const isCurrentlyOpen = dropdownMenu.style.display === "flex" || dropdownMenu.classList.contains("open");
+      const willOpen = !isCurrentlyOpen;
+      if (willOpen) {
+        // Render currently known indexes and open immediately so click feels instant
+        this.renderIndexDropdowns();
+        setIndexMenuOpen(true);
+        // Refresh from disk to include any previously built indexes saved on disk
+        try {
+          await this.loadSavedIndexesFromDisk();
+          if (dropdownMenu.style.display === "flex" || dropdownMenu.classList.contains("open")) {
+            this.renderIndexDropdowns();
+            setIndexMenuOpen(true);
+          }
+        } catch (_) {}
+      } else {
+        setIndexMenuOpen(false);
+      }
+    };
+
+    dropdownTrigger?.addEventListener("click", toggleIndexMenu);
+    dropdownTrigger?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        toggleIndexMenu(e);
+      } else if (e.key === "Escape") {
+        setIndexMenuOpen(false);
+        this.hideIndexContextMenu(root);
+      }
     });
 
-    indexSelect?.addEventListener("change", async () => {
-      await this.activateSavedIndex(indexSelect.value || "", win, root);
+    // Right-click on the Active Index trigger bar -> "Expand index contents"
+    dropdownTrigger?.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.openIndexContextMenu(this.activeIndexName || "", e, win, root);
+    });
+
+    // Prevent clicks inside dropdown menu from bubbling to document closer
+    dropdownMenu?.addEventListener("mousedown", (e) => {
+      e.stopPropagation();
+    });
+    contextMenu?.addEventListener("mousedown", (e) => {
+      e.stopPropagation();
+    });
+
+    // Close the Active Index dropdown & context menu when clicking outside them
+    const onDocPointerDownCloseMenus = (e) => {
+      if (!root.isConnected) {
+        try { win.document.removeEventListener("mousedown", onDocPointerDownCloseMenus, false); } catch (_) {}
+        return;
+      }
+      const target = e.target;
+      const inDropdown = Boolean(dropdownWrap && (dropdownWrap.contains(target) || target?.closest?.("#al-index-dropdown-wrap") === dropdownWrap));
+      const inCtxMenu  = Boolean(contextMenu && (contextMenu.contains(target) || target?.closest?.("#al-index-context-menu") === contextMenu));
+      if (!inDropdown) {
+        setIndexMenuOpen(false);
+      }
+      if (!inCtxMenu) {
+        this.hideIndexContextMenu(root);
+      }
+    };
+    win.document.addEventListener("mousedown", onDocPointerDownCloseMenus, false);
+
+    // Close expanded index contents viewer
+    closeContentsBtn?.addEventListener("click", () => this.hideIndexContents(root));
+    closeContentsBtn?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        this.hideIndexContents(root);
+      }
     });
 
     const handleCreateIndex = async () => {
@@ -971,9 +1108,11 @@ Zotero.AcademicLens = {
     });
 
     // Composer
-    const textarea = root.querySelector("#al-input-query");
-    const sendBtn  = root.querySelector("#send-btn") || root.querySelector("#al-btn-send");
-    const clearBtn = root.querySelector("#al-btn-clear-chat");
+    const textarea       = root.querySelector("#al-input-query");
+    const sendBtn        = root.querySelector("#send-btn") || root.querySelector("#al-btn-send");
+    const clearBtn       = root.querySelector("#al-btn-clear-chat");
+    const saveSessionBtn = root.querySelector("#al-btn-save-session");
+    const loadSessionBtn = root.querySelector("#al-btn-load-session");
 
     sendBtn?.addEventListener("click", () => {
       if (this.isGenerating) {
@@ -1015,6 +1154,16 @@ Zotero.AcademicLens = {
       const area = root.querySelector("#al-messages-area");
       if (area) area.innerHTML = "";
       this.chatHistory = [];
+      this.sessionLogs = [];
+      this.sessionId = this.generateSessionId();
+    });
+
+    saveSessionBtn?.addEventListener("click", () => {
+      this.saveSession(win, root);
+    });
+
+    loadSessionBtn?.addEventListener("click", () => {
+      this.loadSession(win, root);
     });
   },
 
@@ -1027,8 +1176,15 @@ Zotero.AcademicLens = {
     const dropZone = htmlRoot.querySelector("#al-drop-zone");
     let dragCount = 0;   // track enter/leave pairs to handle child-element crossings
 
+    const hasDragType = (dt, type) => {
+      if (!dt || !dt.types) return false;
+      if (typeof dt.types.includes === "function") return dt.types.includes(type);
+      if (typeof dt.types.contains === "function") return dt.types.contains(type);
+      return Array.from(dt.types).includes(type);
+    };
+
     const isZoteroDrag = (dt) => Boolean(
-      dt && dt.types && (dt.types.includes("zotero/item") || dt.types.includes("zotero/collection"))
+      hasDragType(dt, "zotero/item") || hasDragType(dt, "zotero/collection")
     );
 
     const onDragEnter = (e) => {
@@ -1068,7 +1224,7 @@ Zotero.AcademicLens = {
       if (dropZone) dropZone.classList.remove("drag-active");
 
       // 1. Check if a Zotero Collection or Sub-Collection was dropped
-      if (e.dataTransfer.types.includes("zotero/collection")) {
+      if (hasDragType(e.dataTransfer, "zotero/collection")) {
         try {
           const rawColIDs = e.dataTransfer.getData("zotero/collection");
           const collections = [];
@@ -1158,8 +1314,14 @@ Zotero.AcademicLens = {
     const alPaneLib = doc.getElementById("academic-lens-pane-library");
     const alPaneRdr = doc.getElementById("academic-lens-pane-reader");
 
+    const isLibraryTab = win.Zotero_Tabs
+      ? (typeof win.Zotero_Tabs.selectedIsLibrary === "boolean"
+          ? win.Zotero_Tabs.selectedIsLibrary
+          : (win.Zotero_Tabs.selectedType === "library" || win.Zotero_Tabs.selectedType === "library-unloaded" || !win.Zotero_Tabs.selectedType))
+      : Boolean(domItemPane);
+
     const isReaderTab = Boolean(
-      (win.Zotero_Tabs && win.Zotero_Tabs.selectedType && win.Zotero_Tabs.selectedType !== "library") ||
+      (!isLibraryTab && domContextPane) ||
       (!domItemPane && domContextPane)
     );
 
@@ -1202,7 +1364,8 @@ Zotero.AcademicLens = {
       }
 
       tbBtn?.setAttribute("aria-pressed", "true");
-      tbBtn?.setAttribute("selected", "true");
+      if (tbBtn?.toggleAttribute) tbBtn.toggleAttribute("selected", true);
+      else tbBtn?.setAttribute("selected", "true");
       this.windows.set(win, { isOpen: true, isMaximized: Boolean(prevWinState.isMaximized) });
       this.applyMaximizeState(win, Boolean(prevWinState.isMaximized));
       this.observeItemPane(win);
@@ -1212,7 +1375,8 @@ Zotero.AcademicLens = {
       hideIn(domContextPane, alPaneRdr);
 
       tbBtn?.setAttribute("aria-pressed", "false");
-      tbBtn?.removeAttribute("selected");
+      if (tbBtn?.toggleAttribute) tbBtn.toggleAttribute("selected", false);
+      else tbBtn?.removeAttribute("selected");
       this.windows.set(win, { isOpen: false, isMaximized: false });
       this.unobserveItemPane(win);
     }
@@ -1347,8 +1511,10 @@ Zotero.AcademicLens = {
       this.abortGeneration(win);
     }
 
-    // 2. Clear conversation history, selected sources, and cached library search
+    // 2. Clear conversation history, session logs, selected sources, and cached library search
     this.chatHistory = [];
+    this.sessionLogs = [];
+    this.sessionId = this.generateSessionId();
     this.selectedDocuments = [];
     this._librarySearchCache = null;
 
@@ -1367,6 +1533,8 @@ Zotero.AcademicLens = {
 
     // 4. Reset UI across all open windows and both library/reader panes
     this.hideIndexProgress(0);
+    this.hideIndexContents();
+    this.hideIndexContextMenu();
     const winsToReset = [];
     if (win && !win.closed && win.document) winsToReset.push(win);
     if (this.windows) {
@@ -1660,9 +1828,17 @@ Zotero.AcademicLens = {
       .slice(0, 4);
     if (keywords.length === 0) return [];
 
-    let libraryID = 1;
+    let libraryID = Zotero.Libraries?.userLibraryID || 1;
     try {
-      libraryID = win?.ZoteroPane?.getSelectedLibraryID?.() || Zotero.Libraries?.userLibraryID || 1;
+      const zp = win?.ZoteroPane;
+      if (zp && typeof zp.getSelectedLibraryIDs === "function") {
+        const ids = zp.getSelectedLibraryIDs();
+        if (Array.isArray(ids) && ids.length > 0 && ids[0]) {
+          libraryID = ids[0];
+        }
+      } else if (zp && typeof zp.getSelectedLibraryID === "function") {
+        libraryID = zp.getSelectedLibraryID() || libraryID;
+      }
     } catch (_) {}
 
     const entries = await this.getFastLibrarySearchEntries(libraryID);
@@ -1815,45 +1991,73 @@ Zotero.AcademicLens = {
           } catch (_) {}
         }
 
-        // 2. Zotero's built-in .zotero-ft-cache (only trigger full indexing if not cacheOnly)
+        // 2. Fast cache check (Zotero 7–10 compatible: avoids removed/changed Fulltext indexing methods in Zotero 10)
+        const ftService = Zotero.Fulltext || Zotero.FullText || null;
         if (!extractedText || !extractedText.trim()) {
           try {
-            let cacheFile = Zotero.Fulltext?.getItemCacheFile?.(pdfAtt);
-            if ((!cacheFile || !cacheFile.exists()) && !cacheOnly) {
-              try {
-                await Zotero.Fulltext?.indexItems?.([pdfAtt.id], { complete: true });
-              } catch (_) {
-                try { await Zotero.Fulltext?.indexItems?.([pdfAtt.id]); } catch (_2) {}
+            if (ftService && typeof ftService.getItemCacheFile === "function") {
+              const cacheFile = ftService.getItemCacheFile(pdfAtt);
+              if (cacheFile && cacheFile.exists()) {
+                extractedText = await Zotero.File.getContentsAsync(cacheFile.path);
               }
-              cacheFile = Zotero.Fulltext?.getItemCacheFile?.(pdfAtt);
-            }
-            if (cacheFile && cacheFile.exists()) {
-              extractedText = await Zotero.File.getContentsAsync(cacheFile.path);
             }
           } catch (ftErr) {
-            Zotero.debug("[AcademicLens] Fulltext cache extraction warning: " + ftErr);
+            Zotero.debug("[AcademicLens] Fulltext cache read warning: " + ftErr);
           }
         }
 
-        // 3. Fallback: Zotero.PDFWorker.getFullText or Zotero.Fulltext.getItemContent (skipped in cacheOnly fast mode)
+        if (!extractedText || !extractedText.trim()) {
+          try {
+            if (ftService && typeof ftService.getItemContent === "function") {
+              const itemContent = await ftService.getItemContent(pdfAtt.id);
+              if (itemContent && typeof itemContent.content === "string" && itemContent.content.trim()) {
+                extractedText = itemContent.content;
+              } else if (typeof itemContent === "string" && itemContent.trim()) {
+                extractedText = itemContent;
+              }
+            }
+          } catch (_) {}
+        }
+
+        // 3. Active extraction (skipped in cacheOnly fast mode):
+        //    Prefer Zotero.PDFWorker.getFullText (stable across Zotero 7–10), then legacy Fulltext.indexItems fallback
         if (!cacheOnly && (!extractedText || !extractedText.trim())) {
           try {
             const workerRes = await Zotero.PDFWorker?.getFullText?.(pdfAtt.id);
             if (workerRes && typeof workerRes.text === "string" && workerRes.text.trim()) {
               extractedText = workerRes.text;
             }
-          } catch (_) {}
+          } catch (workerErr) {
+            Zotero.debug("[AcademicLens] PDFWorker extraction warning: " + workerErr);
+          }
         }
 
-        if (!cacheOnly && (!extractedText || !extractedText.trim())) {
+        if (!cacheOnly && (!extractedText || !extractedText.trim()) && ftService) {
           try {
-            const itemContent = await Zotero.Fulltext?.getItemContent?.(pdfAtt.id);
-            if (itemContent && typeof itemContent.content === "string") {
-              extractedText = itemContent.content;
-            } else if (typeof itemContent === "string") {
-              extractedText = itemContent;
+            if (typeof ftService.indexItems === "function") {
+              try {
+                await ftService.indexItems([pdfAtt.id], { complete: true });
+              } catch (_) {
+                try { await ftService.indexItems([pdfAtt.id]); } catch (_2) {}
+              }
             }
-          } catch (_) {}
+            if (typeof ftService.getItemCacheFile === "function") {
+              const cacheFile = ftService.getItemCacheFile(pdfAtt);
+              if (cacheFile && cacheFile.exists()) {
+                extractedText = await Zotero.File.getContentsAsync(cacheFile.path);
+              }
+            }
+            if ((!extractedText || !extractedText.trim()) && typeof ftService.getItemContent === "function") {
+              const itemContent = await ftService.getItemContent(pdfAtt.id);
+              if (itemContent && typeof itemContent.content === "string" && itemContent.content.trim()) {
+                extractedText = itemContent.content;
+              } else if (typeof itemContent === "string" && itemContent.trim()) {
+                extractedText = itemContent;
+              }
+            }
+          } catch (ftErr) {
+            Zotero.debug("[AcademicLens] Legacy Fulltext fallback warning: " + ftErr);
+          }
         }
 
         // 4. Write converted .txt file alongside the PDF in Zotero storage (only outside cacheOnly fast mode)
@@ -2952,13 +3156,13 @@ Zotero.AcademicLens = {
     if (!target) {
       this.activeIndexName = "";
       this.saveSettings();
-      this.renderIndexDropdowns("Index deactivated — using Selected Sources / Fast Library Search.", "info");
+      this.renderIndexDropdowns("", "");
       return null;
     }
 
     this.activeIndexName = target;
     this.saveSettings();
-    this.renderIndexDropdowns(`Activating index "${target}"…`, "info");
+    this.renderIndexDropdowns(`Loading index "${target}"…`, "info");
 
     const entry = await this.getOrLoadFaissIndex(target, win);
     if (!entry) {
@@ -2968,12 +3172,217 @@ Zotero.AcademicLens = {
       return null;
     }
 
-    const pCount = entry.paperCount || (entry.docsSummary ? entry.docsSummary.length : 0);
-    this.renderIndexDropdowns(
-      `Active index: ${entry.name} (${pCount} paper${pCount === 1 ? "" : "s"}, ${entry.ntotal || 0} chunks)`,
-      "success"
-    );
+    this.renderIndexDropdowns("", "");
     return entry;
+  },
+
+  hideIndexContextMenu(root = null) {
+    const hideEl = (el) => {
+      if (!el) return;
+      el.style.display = "none";
+      el.innerHTML = "";
+    };
+    if (root) {
+      hideEl(root.querySelector("#al-index-context-menu"));
+    } else if (this.windows) {
+      for (const [w] of this.windows) {
+        if (!w || w.closed || !w.document) continue;
+        w.document.querySelectorAll("#al-index-context-menu").forEach(hideEl);
+      }
+    }
+  },
+
+  openIndexContextMenu(indexName, event, win, root) {
+    const doc = root?.ownerDocument || win?.document;
+    const ctxMenu = root?.querySelector("#al-index-context-menu");
+    if (!ctxMenu || !doc) return;
+
+    const targetName = String(indexName || "").trim();
+    const hasIndex = Boolean(targetName && this.savedIndexes.has(targetName));
+
+    ctxMenu.innerHTML = "";
+
+    const expandItem = doc.createElement("div");
+    expandItem.className = "al-index-context-item" + (hasIndex ? "" : " disabled");
+    expandItem.setAttribute("role", "menuitem");
+    expandItem.style.cssText = `display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 9px;border-radius:4px;font-size:11px;color:${hasIndex ? "#ffffff" : "#7c7c8c"};cursor:${hasIndex ? "pointer" : "default"};user-select:none;`;
+    expandItem.textContent = hasIndex
+      ? "Expand index contents"
+      : "Expand index contents (no index selected)";
+
+    if (hasIndex) {
+      expandItem.addEventListener("mouseenter", () => { expandItem.style.background = "#32323a"; });
+      expandItem.addEventListener("mouseleave", () => { expandItem.style.background = "transparent"; });
+      expandItem.addEventListener("click", async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.hideIndexContextMenu(root);
+        // Also close the index dropdown menu if open
+        const menuEl = root.querySelector("#al-index-dropdown-menu");
+        const trigger = root.querySelector("#al-index-dropdown-trigger");
+        const caretEl = root.querySelector("#al-index-dropdown-caret");
+        if (menuEl) {
+          menuEl.classList.remove("open");
+          menuEl.style.display = "none";
+        }
+        trigger?.classList.remove("open");
+        trigger?.setAttribute("aria-expanded", "false");
+        if (caretEl) caretEl.textContent = "▾";
+        await this.showIndexContents(targetName, win, root);
+      });
+    }
+
+    ctxMenu.appendChild(expandItem);
+
+    // Position menu at cursor while clamping inside the window viewport
+    ctxMenu.style.display = "block";
+    const vw = win?.innerWidth || 800;
+    const vh = win?.innerHeight || 600;
+    const rect = ctxMenu.getBoundingClientRect();
+    const menuW = rect.width || 185;
+    const menuH = rect.height || 34;
+    const left = Math.max(6, Math.min(event.clientX, vw - menuW - 8));
+    const top  = Math.max(6, Math.min(event.clientY, vh - menuH - 8));
+    ctxMenu.style.left = `${left}px`;
+    ctxMenu.style.top  = `${top}px`;
+  },
+
+  hideIndexContents(root = null) {
+    const hidePanel = (panel) => {
+      if (!panel) return;
+      panel.style.display = "none";
+    };
+    if (root) {
+      hidePanel(root.querySelector("#al-index-contents-panel"));
+    } else if (this.windows) {
+      for (const [w] of this.windows) {
+        if (!w || w.closed || !w.document) continue;
+        w.document.querySelectorAll("#al-index-contents-panel").forEach(hidePanel);
+      }
+    }
+  },
+
+  async showIndexContents(indexName, win = null, root = null) {
+    const targetName = String(indexName || "").trim();
+    if (!targetName) return;
+
+    if (!this.savedIndexes.has(targetName)) {
+      await this.loadSavedIndexesFromDisk();
+    }
+    const entry = this.savedIndexes.get(targetName);
+    if (!entry) {
+      this.setIndexStatus(root, `Could not find saved index "${targetName}".`, "error");
+      return;
+    }
+
+    // Count chunks per paper from entry.metas and reconstruct paper list if docsSummary is absent
+    const chunkCounts = new Map();
+    const metaDocsMap = new Map();
+    (Array.isArray(entry.metas) ? entry.metas : []).forEach((m) => {
+      if (!m || typeof m !== "object") return;
+      const key = String(m.docId || m.title || m.source || "unknown");
+      chunkCounts.set(key, (chunkCounts.get(key) || 0) + 1);
+      if (!metaDocsMap.has(key)) {
+        metaDocsMap.set(key, {
+          id: m.docId ?? null,
+          title: m.title || m.source || "Untitled",
+          authors: m.authors || m.firstAuthor || "Unknown",
+          year: m.year || "n.d.",
+          display: m.display || `${m.firstAuthor || "Unknown"} (${m.year || "n.d."})`,
+          hasPdf: Boolean(m.hasPdf)
+        });
+      }
+    });
+
+    const papers = (Array.isArray(entry.docsSummary) && entry.docsSummary.length > 0)
+      ? entry.docsSummary
+      : Array.from(metaDocsMap.values());
+
+    const rootsToUpdate = [];
+    if (root) {
+      rootsToUpdate.push({ root, win: win || root.ownerDocument?.defaultView });
+    } else if (this.windows) {
+      for (const [w] of this.windows) {
+        if (!w || w.closed || !w.document) continue;
+        w.document.querySelectorAll(".al-html-root").forEach(r => rootsToUpdate.push({ root: r, win: w }));
+      }
+    }
+
+    const totalChunks = entry.ntotal || (Array.isArray(entry.texts) ? entry.texts.length : 0);
+    const createdStr = entry.createdAt ? new Date(entry.createdAt).toLocaleString() : "";
+    const metaParts = [
+      `${papers.length} paper${papers.length === 1 ? "" : "s"}`,
+      `${totalChunks} chunks`,
+      entry.embedModel ? `Embeddings: ${entry.embedModel}` : "",
+      createdStr ? `Saved: ${createdStr}` : ""
+    ].filter(Boolean);
+
+    rootsToUpdate.forEach(({ root: r, win: w }) => {
+      const doc = r.ownerDocument || w?.document;
+      const panel   = r.querySelector("#al-index-contents-panel");
+      const titleEl = r.querySelector("#al-index-contents-title");
+      const metaEl  = r.querySelector("#al-index-contents-meta");
+      const listEl  = r.querySelector("#al-index-contents-list");
+      if (!panel || !listEl || !doc) return;
+
+      if (titleEl) {
+        titleEl.textContent = `Index Contents: ${entry.name}`;
+      }
+      if (metaEl) {
+        metaEl.textContent = metaParts.join(" · ");
+      }
+
+      listEl.innerHTML = "";
+      if (papers.length === 0) {
+        const empty = doc.createElement("div");
+        empty.style.cssText = "font-size:11px;color:#8e8e9a;padding:4px 0;";
+        empty.textContent = "No paper metadata found in this index.";
+        listEl.appendChild(empty);
+      } else {
+        papers.forEach((p, idx) => {
+          const row = doc.createElement("div");
+          row.className = "al-index-contents-row";
+          row.style.cssText = "display:flex;flex-direction:column;gap:2px;padding:5px 8px;background:#222229;border:1px solid #2e2e38;border-radius:4px;cursor:pointer;";
+          row.title = p.id ? `Click to select "${p.title}" in Zotero` : (p.title || "");
+
+          const topLine = doc.createElement("div");
+          topLine.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;";
+
+          const leftSpan = doc.createElement("span");
+          leftSpan.style.cssText = "font-size:11px;font-weight:600;color:#ffffff;font-variant-numeric:tabular-nums;";
+          leftSpan.textContent = `[${idx + 1}] ${p.display || `${p.authors || "Unknown"} (${p.year || "n.d."})`}`;
+          topLine.appendChild(leftSpan);
+
+          const key = String(p.id || p.title || "");
+          const cCount = chunkCounts.get(key) || 0;
+          const badge = doc.createElement("span");
+          badge.className = "al-doc-source-badge " + (p.hasPdf ? "pdf-ready" : "no-pdf");
+          badge.textContent = (p.hasPdf ? "PDF .txt" : "Abstract") + (cCount > 0 ? ` · ${cCount} chunks` : "");
+          topLine.appendChild(badge);
+
+          const titleLine = doc.createElement("div");
+          titleLine.style.cssText = "font-size:11px;color:#c6c6d2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+          titleLine.textContent = p.title || "Untitled";
+
+          row.appendChild(topLine);
+          row.appendChild(titleLine);
+
+          if (p.id) {
+            row.addEventListener("click", () => {
+              try {
+                if (w && w.ZoteroPane) {
+                  w.ZoteroPane.selectItem(p.id);
+                }
+              } catch (_) {}
+            });
+          }
+
+          listEl.appendChild(row);
+        });
+      }
+
+      panel.style.display = "flex";
+    });
   },
 
   renderIndexDropdowns(statusMsg = null, statusType = "info") {
@@ -3000,50 +3409,118 @@ Zotero.AcademicLens = {
     winsToUpdate.forEach(w => {
       const roots = w.document.querySelectorAll(".al-html-root");
       roots.forEach(root => {
-        const selectEls = root.querySelectorAll(".al-index-select, #al-select-index");
-        selectEls.forEach(selectEl => {
-          const doc = root.ownerDocument || w.document;
-          selectEl.innerHTML = "";
+        const doc = root.ownerDocument || w.document;
+        const trigger = root.querySelector("#al-index-dropdown-trigger");
+        const textEl  = root.querySelector("#al-index-dropdown-text");
+        const caretEl = root.querySelector("#al-index-dropdown-caret");
+        const menuEl  = root.querySelector("#al-index-dropdown-menu");
 
-          const noneOpt = doc.createElement("option");
-          noneOpt.value = "";
-          noneOpt.textContent = entries.length > 0 ? "None (Auto)" : "No saved indexes";
-          selectEl.appendChild(noneOpt);
+        if (trigger) {
+          trigger.classList.toggle("has-active", activeValid);
+        }
 
-          entries.forEach(entry => {
-            const opt = doc.createElement("option");
-            opt.value = entry.name;
-            const pCount = entry.paperCount || (entry.docsSummary ? entry.docsSummary.length : 0);
-            opt.textContent = `${entry.name} (${pCount}p, ${entry.ntotal || 0}c)`;
-            if (entry.name === this.activeIndexName) {
-              opt.selected = true;
-            }
-            selectEl.appendChild(opt);
-          });
-
-          selectEl.value = activeValid ? this.activeIndexName : "";
+        if (textEl) {
           if (activeEntry) {
             const pCount = activeEntry.paperCount || (activeEntry.docsSummary ? activeEntry.docsSummary.length : 0);
-            selectEl.title = `Active saved index: ${activeEntry.name} (${pCount} paper${pCount === 1 ? "" : "s"}, ${activeEntry.ntotal || 0} chunks). Choose another to switch or "None (Auto)" to deactivate.`;
+            textEl.textContent = `Active Index: ${activeEntry.name} (${pCount} paper${pCount === 1 ? "" : "s"}, ${activeEntry.ntotal || 0} chunks)`;
           } else {
-            selectEl.title = entries.length > 0
-              ? `Select one of ${entries.length} saved FAISS index(es) to activate or reactivate`
-              : "No saved FAISS indexes yet — click + Create New Index to save one";
+            textEl.textContent = "Active Index: No index";
           }
-        });
-
-        const picker = root.querySelector("#al-index-picker");
-        const pill   = root.querySelector("#al-index-state-pill");
-        if (picker) {
-          picker.classList.toggle("has-active", activeValid);
         }
-        if (pill) {
-          pill.classList.toggle("active", activeValid);
-          pill.classList.toggle("inactive", !activeValid);
-          pill.textContent = activeValid ? "Active" : "Off";
-          pill.title = activeValid
-            ? `Using saved index "${this.activeIndexName}"`
-            : "No saved index active (using Selected Sources or Fast Library Search)";
+
+        if (trigger) {
+          trigger.title = activeEntry
+            ? `Active Index: ${activeEntry.name}. Click to switch index or choose "No index". Right-click to expand index contents.`
+            : `Active Index: No index (queries will not use an index). Click to choose a previously built index.`;
+        }
+
+        if (menuEl && doc) {
+          menuEl.innerHTML = "";
+
+          const closeMenu = () => {
+            menuEl.classList.remove("open");
+            menuEl.style.display = "none";
+            trigger?.classList.remove("open");
+            trigger?.setAttribute("aria-expanded", "false");
+            if (caretEl) caretEl.textContent = "▾";
+          };
+
+          const addOption = (value, label, detail, isSelected) => {
+            const item = doc.createElement("div");
+            item.className = "al-index-dropdown-item" + (isSelected ? " selected" : "");
+            item.setAttribute("role", "option");
+            item.setAttribute("aria-selected", isSelected ? "true" : "false");
+            item.setAttribute("tabindex", "0");
+            item.style.cssText = `display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:4px;font-size:11px;color:${isSelected ? "#7bc09d" : "#ffffff"};background:${isSelected ? "#2c3832" : "transparent"};font-weight:${isSelected ? "500" : "400"};cursor:pointer;user-select:none;`;
+            if (value) {
+              item.title = `Click to activate "${label}". Right-click to expand index contents.`;
+            }
+
+            item.addEventListener("mouseenter", () => {
+              if (!isSelected) item.style.background = "#32323a";
+            });
+            item.addEventListener("mouseleave", () => {
+              item.style.background = isSelected ? "#2c3832" : "transparent";
+            });
+
+            const labelSpan = doc.createElement("span");
+            labelSpan.style.cssText = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1;";
+            labelSpan.textContent = label;
+            item.appendChild(labelSpan);
+
+            if (detail) {
+              const detailSpan = doc.createElement("span");
+              detailSpan.style.cssText = "font-size:10px;color:#9a9aaa;white-space:nowrap;flex-shrink:0;";
+              detailSpan.textContent = detail;
+              item.appendChild(detailSpan);
+            }
+
+            const selectThis = async (e) => {
+              if (e) {
+                e.preventDefault();
+                e.stopPropagation();
+              }
+              this.hideIndexContextMenu(root);
+              closeMenu();
+              await this.activateSavedIndex(value, w, root);
+            };
+
+            item.addEventListener("click", selectThis);
+            item.addEventListener("keydown", (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                selectThis(e);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                closeMenu();
+                trigger?.focus();
+              }
+            });
+
+            // Right-click any saved index item -> "Expand index contents"
+            if (value) {
+              item.addEventListener("contextmenu", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                this.openIndexContextMenu(value, e, w, root);
+              });
+            }
+
+            menuEl.appendChild(item);
+          };
+
+          // Default first option: No index
+          addOption("", "No index", !activeValid ? "Selected" : "Do not use index", !activeValid);
+
+          entries.forEach(entry => {
+            const pCount = entry.paperCount || (entry.docsSummary ? entry.docsSummary.length : 0);
+            const isSel = activeValid && entry.name === this.activeIndexName;
+            addOption(
+              entry.name,
+              entry.name,
+              `${pCount}p, ${entry.ntotal || 0}c`,
+              isSel
+            );
+          });
         }
 
         if (statusMsg !== null) {
@@ -3218,14 +3695,15 @@ Zotero.AcademicLens = {
       this.activeIndexName = safeName;
       this.saveSettings();
 
+      // Clear selected papers list once the index is built and saved
+      this.selectedDocuments = [];
+      this.renderDocumentChips(win);
+
       const doneMsg = `Saved "${safeName}" (${docsSummary.length} paper${docsSummary.length === 1 ? "" : "s"}, ${ntotal} chunks)`;
       this.setIndexProgress(100, doneMsg, "complete");
       this.hideIndexProgress(3500);
 
-      this.renderIndexDropdowns(
-        `Active index: ${safeName} (${docsSummary.length} paper${docsSummary.length === 1 ? "" : "s"}, ${ntotal} chunks)`,
-        "success"
-      );
+      this.renderIndexDropdowns("", "");
 
       Zotero.debug(`[AcademicLens] Built FAISS IndexFlatIP "${binFileName}" & "${chunksFileName}": ntotal=${ntotal}, dim=${dim}, mode=${embedMode}`);
       return indexEntry;
@@ -3244,7 +3722,8 @@ Zotero.AcademicLens = {
   },
 
   /**
-   * Scans <ZoteroDataDir>/academic-lens-indexes/ for saved chunks_data.pkl + faiss_index.bin (or *.pkl / *.chunks.json + *.bin).
+   * Scans <ZoteroDataDir>/academic-lens-indexes/ for saved chunks_data.pkl + faiss_index.bin
+   * (as well as any custom *.pkl, *.chunks.json, or *.json index files + *.bin).
    */
   async loadSavedIndexesFromDisk() {
     try {
@@ -3252,26 +3731,42 @@ Zotero.AcademicLens = {
       if (!indexesDir) return;
 
       let childPaths = [];
-      if (typeof IOUtils !== "undefined" && IOUtils.getChildren) {
-        childPaths = await IOUtils.getChildren(indexesDir);
-      } else if (Zotero.File?.pathToFile) {
-        const nsDir = Zotero.File.pathToFile(indexesDir);
-        if (nsDir && nsDir.exists() && nsDir.isDirectory()) {
-          const entries = nsDir.directoryEntries;
-          while (entries.hasMoreElements()) {
-            const f = entries.getNext().QueryInterface(Components.interfaces.nsIFile);
-            if (f && f.path) childPaths.push(f.path);
+      let scannedDisk = false;
+      try {
+        if (typeof IOUtils !== "undefined" && IOUtils.getChildren) {
+          childPaths = await IOUtils.getChildren(indexesDir);
+          scannedDisk = true;
+        }
+      } catch (ioListErr) {
+        Zotero.debug("[AcademicLens] IOUtils.getChildren warning: " + ioListErr);
+      }
+
+      if (!scannedDisk && Zotero.File?.pathToFile) {
+        try {
+          const nsDir = Zotero.File.pathToFile(indexesDir);
+          if (nsDir && nsDir.exists() && nsDir.isDirectory()) {
+            const entries = nsDir.directoryEntries;
+            while (entries.hasMoreElements()) {
+              const f = entries.getNext().QueryInterface(Components.interfaces.nsIFile);
+              if (f && f.path) childPaths.push(f.path);
+            }
+            scannedDisk = true;
           }
+        } catch (nsErr) {
+          Zotero.debug("[AcademicLens] nsIFile directory listing warning: " + nsErr);
         }
       }
 
-      const freshMap = new Map();
+      if (!scannedDisk) return;
+
+      const diskMap = new Map();
       for (const fullPath of childPaths) {
         const pathStr = String(fullPath);
         const isDefaultPkl = /[\\/]chunks_data\.pkl$/i.test(pathStr) || pathStr === "chunks_data.pkl";
         const isCustomPkl  = !isDefaultPkl && /\.pkl$/i.test(pathStr);
         const isLegacyJson = /\.chunks\.json$/i.test(pathStr);
-        if (!isDefaultPkl && !isCustomPkl && !isLegacyJson) continue;
+        const isPlainJson  = !isLegacyJson && /\.json$/i.test(pathStr);
+        if (!isDefaultPkl && !isCustomPkl && !isLegacyJson && !isPlainJson) continue;
         try {
           let rawJson = "";
           if (typeof IOUtils !== "undefined" && IOUtils.readUTF8) {
@@ -3284,14 +3779,16 @@ Zotero.AcademicLens = {
           const data = JSON.parse(rawJson);
           if (!data || !Array.isArray(data.texts) || !Array.isArray(data.metas)) continue;
           const fileBase = pathStr.split(/[\\/]/).pop() || "";
-          const fileStem = fileBase.replace(/(\.chunks\.json|\.pkl)$/i, "");
+          const fileStem = fileBase.replace(/(\.chunks\.json|\.pkl|\.json)$/i, "");
           const idxName = isDefaultPkl
             ? (data.name || "faiss_index")
             : (fileStem || data.name || "faiss_index");
 
           const binPath = isDefaultPkl
             ? ((typeof PathUtils !== "undefined" && PathUtils.join) ? PathUtils.join(indexesDir, "faiss_index.bin") : `${indexesDir}/faiss_index.bin`)
-            : (isCustomPkl ? pathStr.replace(/\.pkl$/i, ".bin") : pathStr.replace(/\.chunks\.json$/i, ".bin"));
+            : (isCustomPkl
+                ? pathStr.replace(/\.pkl$/i, ".bin")
+                : (isLegacyJson ? pathStr.replace(/\.chunks\.json$/i, ".bin") : pathStr.replace(/\.json$/i, ".bin")));
 
           const existing = this.savedIndexes.get(idxName);
           let vectors = (existing && existing.createdAt === (data.createdAt || "") && existing.vectors)
@@ -3314,7 +3811,7 @@ Zotero.AcademicLens = {
             }
           }
 
-          freshMap.set(idxName, {
+          diskMap.set(idxName, {
             name: idxName,
             binPath,
             chunksPath: fullPath,
@@ -3327,17 +3824,26 @@ Zotero.AcademicLens = {
             docsSummary: data.docsSummary || [],
             texts: data.texts,
             metas: data.metas,
-            vectors
+            vectors,
+            _loadedFromDisk: true
           });
         } catch (parseErr) {
           Zotero.debug("[AcademicLens] Error loading index metadata " + fullPath + ": " + parseErr);
         }
       }
 
-      this.savedIndexes = freshMap;
+      // Merge disk indexes while retaining any in-memory-only indexes that were built this session
+      const merged = new Map(diskMap);
+      for (const [name, entry] of this.savedIndexes.entries()) {
+        if (!merged.has(name) && entry && !entry._loadedFromDisk && Array.isArray(entry.texts) && entry.texts.length > 0) {
+          merged.set(name, entry);
+        }
+      }
+      this.savedIndexes = merged;
       if (this.activeIndexName && !this.savedIndexes.has(this.activeIndexName)) {
         this.activeIndexName = "";
       }
+      Zotero.debug(`[AcademicLens] Loaded ${this.savedIndexes.size} saved FAISS index(es) from ${indexesDir}`);
     } catch (err) {
       Zotero.debug("[AcademicLens] loadSavedIndexesFromDisk error: " + err);
     }
@@ -3532,7 +4038,7 @@ Zotero.AcademicLens = {
 
     textarea.value = "";
 
-    const selectedIndexName = pane.querySelector("#al-select-index")?.value || this.activeIndexName || "";
+    const selectedIndexName = String(this.activeIndexName || "").trim();
     const useFaissIndex = Boolean(selectedIndexName);
     const isAutoSearch  = (!useFaissIndex && this.selectedDocuments.length === 0);
 
@@ -3753,7 +4259,8 @@ Zotero.AcademicLens = {
 
       assistantMsgEl?.querySelector(".book")?.remove();
       contentEl?.classList.remove("al-streaming-cursor");
-      this.finalizeAssistantMessage(assistantMsgEl, fullText, win.document, queryDocs, win);
+      const sessionEntry = this.recordSessionChat(query, fullText, queryDocs);
+      this.finalizeAssistantMessage(assistantMsgEl, fullText, win.document, queryDocs, win, sessionEntry.msg_id, null);
 
       this.chatHistory.push({ role: "user",      content: query });
       this.chatHistory.push({ role: "assistant", content: fullText });
@@ -3811,7 +4318,52 @@ Zotero.AcademicLens = {
     contentEl.textContent = text;
   },
 
-  finalizeAssistantMessage(msgEl, fullResponse, doc, sourceDocs = [], win = null) {
+  createRankingUI(container, msgId, doc = null, initialRating = null) {
+    if (!container) return;
+    const docToUse = doc || container.ownerDocument;
+    if (!docToUse) return;
+
+    container.querySelector(".feedback-container")?.remove();
+
+    const feedbackDiv = docToUse.createElement("div");
+    feedbackDiv.className = "feedback-container";
+    if (msgId) feedbackDiv.dataset.msgId = String(msgId);
+    feedbackDiv.innerHTML = '<span style="font-size:0.7rem; color:#999;">Rate this response:</span>';
+
+    const selectedNum = Number(initialRating);
+
+    [1, 2, 3, 4, 5].forEach(num => {
+      const btn = docToUse.createElement("button");
+      btn.className = "rank-btn" + (selectedNum === num ? " selected" : "");
+      btn.textContent = String(num);
+      btn.dataset.rating = String(num);
+      btn.title = `Rate response ${num} out of 5`;
+      btn.onclick = () => {
+        // Update selection in this container and any mirrored pane with the same msgId
+        const applySelection = (fbEl) => {
+          fbEl.querySelectorAll(".rank-btn").forEach(b => {
+            b.classList.toggle("selected", Number(b.dataset.rating) === num);
+          });
+        };
+        applySelection(feedbackDiv);
+        if (msgId && docToUse.querySelectorAll) {
+          docToUse.querySelectorAll(".feedback-container").forEach(fb => {
+            if (fb !== feedbackDiv && fb.dataset?.msgId === String(msgId)) {
+              applySelection(fb);
+            }
+          });
+        }
+        if (msgId) {
+          this.recordSessionFeedback(msgId, num);
+        }
+      };
+      feedbackDiv.appendChild(btn);
+    });
+
+    container.appendChild(feedbackDiv);
+  },
+
+  finalizeAssistantMessage(msgEl, fullResponse, doc, sourceDocs = [], win = null, msgId = null, initialRating = null) {
     if (!msgEl) return;
     const contentEl = msgEl.querySelector(".al-msg-content");
     if (!contentEl) return;
@@ -3865,6 +4417,9 @@ Zotero.AcademicLens = {
       srcList.appendChild(tagsWrapper);
       msgEl.appendChild(srcList);
     }
+
+    // Feedback ranking section at the bottom of the response (matching templates/index.html)
+    this.createRankingUI(msgEl, msgId, docToUse, initialRating);
   },
 
   appendMessage(pane, sender, text, win = null) {
@@ -3941,6 +4496,418 @@ Zotero.AcademicLens = {
     return false;
   },
 
+  /* ============================================================
+     Session Export & Import (JSON, ported from app.py & index.html)
+  ============================================================ */
+
+  generateSessionId() {
+    return (
+      Math.random().toString(36).substring(2, 15) +
+      Math.random().toString(36).substring(2, 15)
+    );
+  },
+
+  formatSessionTimestamp(date = new Date()) {
+    const pad = (n) => String(n).padStart(2, "0");
+    return (
+      `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+      `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+    );
+  },
+
+  recordSessionChat(query, rawResponse, sourceDocs = [], msgId = null) {
+    if (!this.sessionId) {
+      this.sessionId = this.generateSessionId();
+    }
+    const finalMsgId = msgId || `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const sources = (Array.isArray(sourceDocs) ? sourceDocs : []).map(d => ({
+      file: d.txtPath || d.title || d.display || "",
+      url: d.url || "#",
+      display: d.display || `${d.firstAuthor || "Unknown"} (${d.year || "n.d."})`,
+      id: d.id ?? null,
+      title: d.title || d.display || "Untitled",
+      authors: d.authors || d.firstAuthor || "Unknown",
+      year: d.year || "n.d."
+    }));
+
+    let formattedResponse = this.cleanResponseTags(rawResponse || "");
+    formattedResponse = this.formatBulletPoints(formattedResponse);
+    formattedResponse = formattedResponse.replace(/\[\[(\d+)\]\]/g, "[$1]");
+
+    const entry = {
+      type: "chat",
+      session_id: this.sessionId,
+      msg_id: finalMsgId,
+      timestamp: this.formatSessionTimestamp(new Date()),
+      query: String(query || ""),
+      response: formattedResponse,
+      rating: null,
+      sources
+    };
+    this.sessionLogs.push(entry);
+    return entry;
+  },
+
+  recordSessionFeedback(msgId, rating) {
+    const id = String(msgId || "").trim();
+    const score = Number(rating);
+    if (!id || !Number.isFinite(score) || score < 1 || score > 5) return null;
+
+    if (!this.sessionId) {
+      this.sessionId = this.generateSessionId();
+    }
+
+    // 1. Attach rating directly to the matching chat entry for convenient inspection
+    const chatEntry = this.sessionLogs.find(
+      e => e && e.type === "chat" && String(e.msg_id) === id
+    );
+    if (chatEntry) {
+      chatEntry.rating = score;
+    }
+
+    // 2. Also maintain a "type": "feedback" log entry matching app.py's /feedback schema
+    const ts = this.formatSessionTimestamp(new Date());
+    const existingFb = this.sessionLogs.find(
+      e => e && e.type === "feedback" && String(e.msg_id) === id
+    );
+    if (existingFb) {
+      existingFb.rating = score;
+      existingFb.timestamp = ts;
+      return existingFb;
+    }
+
+    const fbEntry = {
+      type: "feedback",
+      session_id: chatEntry?.session_id || this.sessionId,
+      msg_id: id,
+      rating: score,
+      timestamp: ts
+    };
+    this.sessionLogs.push(fbEntry);
+    return fbEntry;
+  },
+
+  async pickSessionFile(win, mode, defaultFilename = "") {
+    if (typeof Components === "undefined" || !Components.classes || !Components.interfaces?.nsIFilePicker) {
+      return null;
+    }
+    const nsIFilePicker = Components.interfaces.nsIFilePicker;
+    const fp = Components.classes["@mozilla.org/filepicker;1"].createInstance(nsIFilePicker);
+    const title = mode === nsIFilePicker.modeSave
+      ? "Save Academic Lens Session"
+      : "Load Academic Lens Session";
+
+    if (win && win.browsingContext) {
+      try {
+        fp.init(win.browsingContext, title, mode);
+      } catch (_) {
+        fp.init(win, title, mode);
+      }
+    } else {
+      fp.init(win, title, mode);
+    }
+
+    if (mode === nsIFilePicker.modeSave) {
+      fp.appendFilter("JSON Files (*.json)", "*.json");
+      fp.appendFilters(nsIFilePicker.filterAll);
+      fp.defaultString = defaultFilename || `session_${this.sessionId || "export"}.json`;
+      fp.defaultExtension = "json";
+    } else {
+      fp.appendFilter("Session JSON Files (*.json, *.jsonl)", "*.json; *.jsonl");
+      fp.appendFilters(nsIFilePicker.filterAll);
+    }
+
+    const rv = await new Promise((resolve) => {
+      if (typeof fp.open === "function") {
+        fp.open((res) => resolve(res));
+      } else if (typeof fp.show === "function") {
+        resolve(fp.show());
+      } else {
+        resolve(nsIFilePicker.returnCancel);
+      }
+    });
+
+    if (rv === nsIFilePicker.returnOK || rv === nsIFilePicker.returnReplace) {
+      return fp.file || null;
+    }
+    return { cancelled: true };
+  },
+
+  async saveSession(win, root = null) {
+    try {
+      if (!this.sessionLogs || this.sessionLogs.length === 0) {
+        this._alert(win, "There are no chat messages in the current session to save yet.");
+        return;
+      }
+
+      if (!this.sessionId) {
+        this.sessionId = this.generateSessionId();
+      }
+
+      const defaultFilename = `session_${this.sessionId}.json`;
+      const jsonText = JSON.stringify(this.sessionLogs, null, 2);
+
+      // Primary path: Zotero native Save File Picker
+      const nsIFilePicker = typeof Components !== "undefined" ? Components.interfaces?.nsIFilePicker : null;
+      if (nsIFilePicker) {
+        const picked = await this.pickSessionFile(win, nsIFilePicker.modeSave, defaultFilename);
+        if (picked && picked.cancelled) return;
+        if (picked && picked.path) {
+          let targetPath = picked.path;
+          if (!/\.(json|jsonl)$/i.test(targetPath)) {
+            targetPath += ".json";
+          }
+          if (typeof IOUtils !== "undefined" && IOUtils.writeUTF8) {
+            await IOUtils.writeUTF8(targetPath, jsonText);
+          } else if (Zotero.File?.putContentsAsync) {
+            await Zotero.File.putContentsAsync(Zotero.File.pathToFile(targetPath), jsonText);
+          } else {
+            throw new Error("File write API unavailable");
+          }
+          const shortName = targetPath.split(/[\\/]/).pop() || defaultFilename;
+          this.setIndexStatus(root, `Saved session (${this.sessionLogs.length} exchange${this.sessionLogs.length === 1 ? "" : "s"}) to ${shortName}.`, "success");
+          if (win?.setTimeout) {
+            win.setTimeout(() => this.setIndexStatus(root, "", ""), 4000);
+          }
+          return;
+        }
+      }
+
+      // Fallback path: browser Blob download (matching templates/index.html)
+      const doc = root?.ownerDocument || win?.document;
+      if (doc && win?.URL?.createObjectURL) {
+        const blob = new win.Blob([jsonText], { type: "application/json" });
+        const url = win.URL.createObjectURL(blob);
+        const a = doc.createElement("a");
+        a.href = url;
+        a.download = defaultFilename;
+        doc.body.appendChild(a);
+        a.click();
+        win.URL.revokeObjectURL(url);
+        a.remove();
+        this.setIndexStatus(root, `Exported session to ${defaultFilename}.`, "success");
+        if (win?.setTimeout) {
+          win.setTimeout(() => this.setIndexStatus(root, "", ""), 4000);
+        }
+      }
+    } catch (err) {
+      Zotero.debug("[AcademicLens] saveSession error: " + err);
+      this._alert(win, "Failed to save session: " + (err?.message || err));
+    }
+  },
+
+  async loadSession(win, root = null) {
+    try {
+      const nsIFilePicker = typeof Components !== "undefined" ? Components.interfaces?.nsIFilePicker : null;
+      let rawText = "";
+      let loadedName = "";
+
+      if (nsIFilePicker) {
+        const picked = await this.pickSessionFile(win, nsIFilePicker.modeOpen);
+        if (picked && picked.cancelled) return;
+        if (picked && picked.path) {
+          loadedName = picked.leafName || picked.path.split(/[\\/]/).pop() || "session.json";
+          if (typeof IOUtils !== "undefined" && IOUtils.readUTF8) {
+            rawText = await IOUtils.readUTF8(picked.path);
+          } else if (Zotero.File?.getContentsAsync) {
+            rawText = await Zotero.File.getContentsAsync(picked.path);
+          } else {
+            throw new Error("File read API unavailable");
+          }
+        }
+      } else {
+        // Fallback path: hidden <input type="file"> (matching templates/index.html)
+        const doc = root?.ownerDocument || win?.document;
+        if (!doc) return;
+        const result = await new Promise((resolve, reject) => {
+          const input = doc.createElement("input");
+          input.type = "file";
+          input.accept = ".json,.jsonl,application/json";
+          input.style.display = "none";
+          input.addEventListener("change", () => {
+            const file = input.files?.[0];
+            input.remove();
+            if (!file) { resolve(null); return; }
+            const reader = new (win.FileReader || FileReader)();
+            reader.onload = (ev) => resolve({ name: file.name, text: String(ev.target?.result || "") });
+            reader.onerror = () => reject(new Error("Could not read selected file"));
+            reader.readAsText(file);
+          }, { once: true });
+          doc.body.appendChild(input);
+          input.click();
+        });
+        if (!result) return;
+        loadedName = result.name;
+        rawText = result.text;
+      }
+
+      if (!rawText || !rawText.trim()) {
+        throw new Error("Selected session file is empty.");
+      }
+
+      const logs = this.parseSessionJson(rawText);
+      const count = this.applyLoadedSession(logs, win);
+      if (count === 0) {
+        throw new Error("No chat entries found in the selected session file.");
+      }
+
+      this.setIndexStatus(root, `Loaded session "${loadedName}" (${count} exchange${count === 1 ? "" : "s"}).`, "success");
+      if (win?.setTimeout) {
+        win.setTimeout(() => this.setIndexStatus(root, "", ""), 4000);
+      }
+    } catch (err) {
+      Zotero.debug("[AcademicLens] loadSession error: " + err);
+      this._alert(win, "Failed to load session: " + (err?.message || err));
+    }
+  },
+
+  parseSessionJson(rawText) {
+    const trimmed = String(rawText || "").trim();
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) return parsed;
+      if (parsed && Array.isArray(parsed.logs)) return parsed.logs;
+      if (parsed && Array.isArray(parsed.messages)) return parsed.messages;
+      throw new Error("Invalid session format (expected a JSON array of chat entries).");
+    } catch (jsonErr) {
+      // Fallback: support JSONL (one JSON object per line, matching metrics/chat_logs.jsonl)
+      const lines = trimmed.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      const parsedLines = [];
+      for (const line of lines) {
+        try {
+          parsedLines.push(JSON.parse(line));
+        } catch (_) {
+          throw new Error("Invalid JSON session file.");
+        }
+      }
+      if (parsedLines.length > 0) return parsedLines;
+      throw jsonErr;
+    }
+  },
+
+  normalizeLoadedSource(src, idx = 0) {
+    if (!src || typeof src !== "object") {
+      return {
+        id: null,
+        title: `Source ${idx + 1}`,
+        authors: "Unknown",
+        firstAuthor: "Unknown",
+        year: "n.d.",
+        display: `Source ${idx + 1}`,
+        url: "#",
+        txtPath: ""
+      };
+    }
+    const fileLabel = String(src.file || "").replace(/\.[^.]+$/, "").trim();
+    const display = String(src.display || src.title || fileLabel || `Source ${idx + 1}`).trim();
+    const title = String(src.title || fileLabel || display).trim();
+    const authors = String(src.authors || src.firstAuthor || display).trim();
+    return {
+      id: src.id ?? null,
+      title,
+      authors,
+      firstAuthor: String(src.firstAuthor || authors.split(",")[0] || "Unknown").trim(),
+      year: String(src.year || "n.d.").trim(),
+      display,
+      url: String(src.url || "#").trim() || "#",
+      txtPath: String(src.file || "").trim()
+    };
+  },
+
+  applyLoadedSession(logs, win) {
+    const rawLogs = Array.isArray(logs) ? logs : [];
+    const chatEntries = rawLogs.filter(
+      log => log && typeof log === "object" && (log.type === "chat" || (typeof log.query === "string" && typeof log.response === "string"))
+    );
+    if (chatEntries.length === 0) return 0;
+
+    // Collect saved feedback ratings keyed by msg_id (from app.py's type:"feedback" entries)
+    const feedbackByMsgId = new Map();
+    rawLogs.forEach(log => {
+      if (log && log.type === "feedback" && log.msg_id && log.rating != null) {
+        feedbackByMsgId.set(String(log.msg_id), {
+          rating: Number(log.rating),
+          timestamp: log.timestamp || this.formatSessionTimestamp(new Date()),
+          session_id: log.session_id || ""
+        });
+      }
+    });
+
+    if (this.isGenerating || this.abortController) {
+      this.abortGeneration(win);
+    }
+
+    this.chatHistory = [];
+    this.sessionLogs = [];
+
+    const panes = Array.from(win.document.querySelectorAll("#academic-lens-pane-library, #academic-lens-pane-reader"));
+    panes.forEach(pane => {
+      const area = pane.querySelector("#al-messages-area");
+      if (area) area.innerHTML = "";
+    });
+
+    chatEntries.forEach((log, entryIdx) => {
+      if (log.session_id) {
+        this.sessionId = String(log.session_id);
+      }
+      const msgId = String(log.msg_id || `msg_loaded_${entryIdx + 1}`);
+      const queryText = String(log.query || "");
+      const responseText = String(log.response || "");
+      const normalizedSources = Array.isArray(log.sources)
+        ? log.sources.map((s, i) => this.normalizeLoadedSource(s, i))
+        : [];
+      const fbRecord = feedbackByMsgId.get(msgId);
+      const savedRating = fbRecord ? fbRecord.rating : (log.rating != null ? Number(log.rating) : null);
+
+      panes.forEach(pane => {
+        this.appendMessage(pane, "user", queryText, win);
+        const assistantMsgEl = this.appendMessage(pane, "assistant", "", win);
+        this.finalizeAssistantMessage(assistantMsgEl, responseText, win.document, normalizedSources, win, msgId, savedRating);
+      });
+
+      this.chatHistory.push({ role: "user", content: queryText });
+      this.chatHistory.push({ role: "assistant", content: responseText });
+
+      const entrySessionId = log.session_id || this.sessionId || this.generateSessionId();
+      this.sessionLogs.push({
+        type: "chat",
+        session_id: entrySessionId,
+        msg_id: msgId,
+        timestamp: log.timestamp || this.formatSessionTimestamp(new Date()),
+        query: queryText,
+        response: responseText,
+        rating: Number.isFinite(savedRating) ? savedRating : null,
+        sources: normalizedSources.map(d => ({
+          file: d.txtPath || d.title || d.display,
+          url: d.url || "#",
+          display: d.display,
+          id: d.id,
+          title: d.title,
+          authors: d.authors,
+          year: d.year
+        }))
+      });
+
+      if (Number.isFinite(savedRating) && savedRating >= 1 && savedRating <= 5) {
+        this.sessionLogs.push({
+          type: "feedback",
+          session_id: fbRecord?.session_id || entrySessionId,
+          msg_id: msgId,
+          rating: savedRating,
+          timestamp: fbRecord?.timestamp || this.formatSessionTimestamp(new Date())
+        });
+      }
+    });
+
+    panes.forEach(pane => {
+      const area = pane.querySelector("#al-messages-area");
+      if (area) area.scrollTop = area.scrollHeight;
+    });
+
+    return chatEntries.length;
+  },
+
   escapeHtml(str) {
     if (!str) return "";
     return str
@@ -3971,43 +4938,225 @@ Zotero.AcademicLens = {
     if (warning) warning.classList.remove("visible");
   },
 
-  async testEndpoint(root) {
+  startEndpointPolling(win) {
+    if (!win || win.closed || typeof win.setInterval !== "function") return;
+    this.stopEndpointPolling(win);
+    const intervalMs = this.ENDPOINT_POLL_INTERVAL_MS || 5000;
+    const timerId = win.setInterval(() => {
+      if (!win || win.closed || !win.document) {
+        this.stopEndpointPolling(win);
+        return;
+      }
+      this.pollWindowEndpoint(win);
+    }, intervalMs);
+    this._endpointPollTimers.set(win, timerId);
+    Zotero.debug(`[AcademicLens] Started endpoint connection polling every ${intervalMs}ms`);
+  },
+
+  stopEndpointPolling(win) {
+    if (!this._endpointPollTimers || !this._endpointPollTimers.has(win)) return;
+    const timerId = this._endpointPollTimers.get(win);
+    try {
+      if (win && !win.closed && typeof win.clearInterval === "function") {
+        win.clearInterval(timerId);
+      }
+    } catch (_) {}
+    this._endpointPollTimers.delete(win);
+  },
+
+  stopAllEndpointPolling() {
+    if (!this._endpointPollTimers) return;
+    for (const [win, timerId] of Array.from(this._endpointPollTimers.entries())) {
+      try {
+        if (win && !win.closed && typeof win.clearInterval === "function") {
+          win.clearInterval(timerId);
+        }
+      } catch (_) {}
+    }
+    this._endpointPollTimers.clear();
+  },
+
+  async pollWindowEndpoint(win) {
+    if (!win || win.closed || !win.document) return;
+    const roots = Array.from(win.document.querySelectorAll(".al-html-root"));
+    if (roots.length === 0) return;
+
     if (!this.connectionEnabled) {
-      this.setPausedState(root);
+      roots.forEach(r => this.setPausedState(r));
+      return;
+    }
+
+    // Prefer the currently visible pane's root as the source of endpoint/model inputs
+    const visibleRoot = roots.find(r => {
+      const shell = r.closest?.(".al-vbox-shell");
+      return !shell || shell.style.display !== "none";
+    }) || roots[0];
+
+    await this.testEndpoint(visibleRoot, { silent: true, syncAllRoots: true });
+  },
+
+  applyEndpointResult(roots, { testUrl, targetModel, availableModels = [], ok = false, errorMessage = "" }) {
+    const listKey = availableModels.join("\u0000");
+
+    // Check if the specific model configured is actually hosted
+    const hasExactModel = ok && targetModel && availableModels.includes(targetModel);
+    // Case-insensitive / prefix matching fallback (e.g. "llama3.2:3b" vs "llama3.2")
+    const hasFuzzyModel = ok && targetModel && availableModels.some(
+      m => m.toLowerCase().includes(targetModel.toLowerCase()) || targetModel.toLowerCase().includes(m.toLowerCase())
+    );
+
+    roots.forEach(r => {
+      if (!r || !r.isConnected) return;
+      const doc = r.ownerDocument || (typeof document !== "undefined" ? document : null);
+      const statusText = r.querySelector("#al-cfg-status-text");
+      const badge = r.querySelector("#al-cfg-conn-badge");
+      const warning = r.querySelector("#al-cfg-warning");
+      const modelSelect = r.querySelector("#al-select-model");
+
+      if (ok) {
+        if (modelSelect) {
+          const isFocused = Boolean(doc && doc.activeElement === modelSelect);
+          const prevKey = modelSelect.dataset?.alModelsKey || "";
+          if (availableModels.length > 0 && doc) {
+            if (!isFocused && (prevKey !== listKey || modelSelect.options.length <= 1)) {
+              modelSelect.innerHTML = '<option value="">Select available model…</option>';
+              availableModels.forEach(m => {
+                const opt = doc.createElement("option");
+                opt.value = m;
+                opt.textContent = m;
+                if (m === targetModel) opt.selected = true;
+                modelSelect.appendChild(opt);
+              });
+              if (modelSelect.dataset) modelSelect.dataset.alModelsKey = listKey;
+            }
+            modelSelect.style.display = "inline-block";
+          } else if (!isFocused) {
+            modelSelect.style.display = "none";
+            if (modelSelect.dataset) modelSelect.dataset.alModelsKey = "";
+          }
+        }
+
+        if (hasExactModel || hasFuzzyModel) {
+          if (statusText) {
+            statusText.className = "al-cfg-status-text connected";
+            statusText.textContent = "Online";
+          }
+          if (badge) {
+            badge.className = "al-conn-badge connected";
+            badge.textContent = `✓ Ready (${targetModel})`;
+          }
+          if (warning) warning.classList.remove("visible");
+        } else if (availableModels.length > 0) {
+          if (statusText) {
+            statusText.className = "al-cfg-status-text model-missing";
+            statusText.textContent = "Model Missing";
+          }
+          if (badge) {
+            badge.className = "al-conn-badge model-missing";
+            badge.textContent = `⚠ Model "${targetModel}" not found`;
+          }
+          if (warning) {
+            warning.innerHTML = `Endpoint is online, but model <b>${this.escapeHtml(targetModel)}</b> is not hosted.<br/>` +
+              `Available: <b>${this.escapeHtml(availableModels.join(", "))}</b>. Select from dropdown or run <code>ollama run ${this.escapeHtml(targetModel)}</code>.`;
+            warning.classList.add("visible");
+          }
+        } else {
+          if (statusText) {
+            statusText.className = "al-cfg-status-text model-missing";
+            statusText.textContent = "No Models";
+          }
+          if (badge) {
+            badge.className = "al-conn-badge model-missing";
+            badge.textContent = "⚠ Endpoint online, no models";
+          }
+          if (warning) {
+            warning.textContent = `Endpoint is reachable, but returned 0 models. Check that your LLM server has models pulled and loaded.`;
+            warning.classList.add("visible");
+          }
+        }
+      } else {
+        if (statusText) {
+          statusText.className = "al-cfg-status-text disconnected";
+          statusText.textContent = "Offline";
+        }
+        if (badge) {
+          badge.className = "al-conn-badge disconnected";
+          badge.textContent = "✗ Endpoint not reachable";
+        }
+        if (warning) {
+          warning.textContent = `⚠ Cannot connect to ${testUrl}: ${errorMessage}`;
+          warning.classList.add("visible");
+        }
+      }
+    });
+  },
+
+  async testEndpoint(root, options = {}) {
+    const { silent = false, syncAllRoots = false } = options || {};
+    if (!root) return;
+
+    const ownerDoc = root.ownerDocument || (typeof document !== "undefined" ? document : null);
+    const ownerWin = ownerDoc?.defaultView || (typeof Zotero !== "undefined" && Zotero.getMainWindow ? Zotero.getMainWindow() : null);
+    const targetRoots = (syncAllRoots && ownerDoc)
+      ? Array.from(ownerDoc.querySelectorAll(".al-html-root"))
+      : [root];
+
+    if (!this.connectionEnabled) {
+      targetRoots.forEach(r => this.setPausedState(r));
+      return;
+    }
+
+    if (silent && this._endpointCheckInFlight) {
       return;
     }
 
     const statusText = root.querySelector("#al-cfg-status-text");
     const badge = root.querySelector("#al-cfg-conn-badge");
-    const warning = root.querySelector("#al-cfg-warning");
     const testBtn = root.querySelector("#al-btn-cfg-test");
     const epInput = root.querySelector("#al-input-endpoint");
     const modelInput = root.querySelector("#al-input-model");
-    const modelSelect = root.querySelector("#al-select-model");
 
     const rawEp = epInput && typeof epInput.value === "string" && epInput.value.trim() ? epInput.value.trim() : (this.endpoint || "");
     const testUrl = (rawEp || this.DEFAULT_ENDPOINT).replace(/\/+$/, "");
     const targetModel = (modelInput && typeof modelInput.value === "string" && modelInput.value.trim() ? modelInput.value.trim() : (this.modelName || ""));
 
-    if (statusText) {
-      statusText.className = "al-cfg-status-text checking";
-      statusText.textContent = "Checking…";
+    if (!silent) {
+      if (statusText) {
+        statusText.className = "al-cfg-status-text checking";
+        statusText.textContent = "Checking…";
+      }
+      if (badge) {
+        badge.className = "al-conn-badge checking";
+        badge.textContent = "Checking endpoint…";
+      }
+      if (testBtn) testBtn.textContent = "…";
     }
-    if (badge) {
-      badge.className = "al-conn-badge checking";
-      badge.textContent = "Checking endpoint…";
-    }
-    if (testBtn) testBtn.textContent = "…";
+
+    this._endpointCheckInFlight = true;
+    let timeoutId = null;
 
     try {
       if (!testUrl || !/^https?:\/\/.+/.test(testUrl)) {
         throw new Error("Invalid endpoint URL (must start with http:// or https://)");
       }
 
-      const fetchFn = (typeof fetch !== "undefined" ? fetch : (root.ownerDocument?.defaultView?.fetch || win?.fetch || Zotero.getMainWindow()?.fetch));
+      const fetchFn = (typeof fetch !== "undefined" ? fetch : (ownerWin?.fetch || null));
+      if (!fetchFn) {
+        throw new Error("Fetch API unavailable");
+      }
+
+      const AbortCtrl = ownerWin?.AbortController || (typeof AbortController !== "undefined" ? AbortController : null);
+      const ctrl = AbortCtrl ? new AbortCtrl() : null;
+      if (ctrl && ownerWin?.setTimeout) {
+        timeoutId = ownerWin.setTimeout(() => {
+          try { ctrl.abort(); } catch (_) {}
+        }, 4000);
+      }
+
       const r = await fetchFn(`${testUrl}/v1/models`, {
         method: "GET",
         headers: { "Authorization": "Bearer ollama" },
+        signal: ctrl?.signal
       });
 
       if (!r.ok) {
@@ -4017,84 +5166,32 @@ Zotero.AcademicLens = {
       const json = await r.json();
       const availableModels = ((json && json.data) || []).map(m => m.id).filter(Boolean);
 
-      // Populate dropdown if models exist
-      if (modelSelect) {
-        const doc = root.ownerDocument || (typeof document !== "undefined" ? document : null);
-        if (availableModels.length > 0 && doc) {
-          modelSelect.innerHTML = '<option value="">Select available model…</option>';
-          availableModels.forEach(m => {
-            const opt = doc.createElement("option");
-            opt.value = m;
-            opt.textContent = m;
-            if (m === targetModel) opt.selected = true;
-            modelSelect.appendChild(opt);
-          });
-          modelSelect.style.display = "inline-block";
-        } else {
-          modelSelect.style.display = "none";
-        }
+      if (this._lastEndpointOnline === false) {
+        this._embedEndpointFailed.clear();
       }
+      this._lastEndpointOnline = true;
 
-      // Check if the specific model configured is actually hosted
-      const hasExactModel = targetModel && availableModels.includes(targetModel);
-      // Case-insensitive / prefix matching fallback (e.g. "llama3.2:3b" vs "llama3.2")
-      const hasFuzzyModel = targetModel && availableModels.some(m => m.toLowerCase().includes(targetModel.toLowerCase()) || targetModel.toLowerCase().includes(m.toLowerCase()));
-
-      if (hasExactModel || hasFuzzyModel) {
-        if (statusText) {
-          statusText.className = "al-cfg-status-text connected";
-          statusText.textContent = "Online";
-        }
-        if (badge) {
-          badge.className = "al-conn-badge connected";
-          badge.textContent = `✓ Ready (${targetModel})`;
-        }
-        if (warning) warning.classList.remove("visible");
-      } else if (availableModels.length > 0) {
-        // Endpoint is alive, but requested model is NOT hosted
-        if (statusText) {
-          statusText.className = "al-cfg-status-text model-missing";
-          statusText.textContent = "Model Missing";
-        }
-        if (badge) {
-          badge.className = "al-conn-badge model-missing";
-          badge.textContent = `⚠ Model "${targetModel}" not found`;
-        }
-        if (warning) {
-          warning.innerHTML = `Endpoint is online, but model <b>${this.escapeHtml(targetModel)}</b> is not hosted.<br/>` +
-            `Available: <b>${this.escapeHtml(availableModels.join(", "))}</b>. Select from dropdown or run <code>ollama run ${this.escapeHtml(targetModel)}</code>.`;
-          warning.classList.add("visible");
-        }
-      } else {
-        // Endpoint online but no models loaded
-        if (statusText) {
-          statusText.className = "al-cfg-status-text model-missing";
-          statusText.textContent = "No Models";
-        }
-        if (badge) {
-          badge.className = "al-conn-badge model-missing";
-          badge.textContent = "⚠ Endpoint online, no models";
-        }
-        if (warning) {
-          warning.textContent = `Endpoint is reachable, but returned 0 models. Check that your LLM server has models pulled and loaded.`;
-          warning.classList.add("visible");
-        }
-      }
+      this.applyEndpointResult(targetRoots, {
+        testUrl,
+        targetModel,
+        availableModels,
+        ok: true
+      });
     } catch (e) {
-      if (statusText) {
-        statusText.className = "al-cfg-status-text disconnected";
-        statusText.textContent = "Offline";
-      }
-      if (badge) {
-        badge.className = "al-conn-badge disconnected";
-        badge.textContent = "✗ Endpoint not reachable";
-      }
-      if (warning) {
-        warning.textContent = `⚠ Cannot connect to ${testUrl}: ${e.message}`;
-        warning.classList.add("visible");
-      }
+      this._lastEndpointOnline = false;
+      const errMsg = e?.name === "AbortError" ? "Connection timed out" : (e?.message || String(e));
+      this.applyEndpointResult(targetRoots, {
+        testUrl,
+        targetModel,
+        ok: false,
+        errorMessage: errMsg
+      });
     } finally {
-      if (testBtn) testBtn.textContent = "Test";
+      if (timeoutId && ownerWin?.clearTimeout) {
+        try { ownerWin.clearTimeout(timeoutId); } catch (_) {}
+      }
+      this._endpointCheckInFlight = false;
+      if (!silent && testBtn) testBtn.textContent = "Test";
     }
   },
 
@@ -4108,12 +5205,12 @@ Zotero.AcademicLens = {
     if (fetchBtn) fetchBtn.textContent = "Fetching…";
 
     try {
-      await this.testEndpoint(root);
+      await this.testEndpoint(root, { silent: false, syncAllRoots: true });
       if (fetchBtn) fetchBtn.textContent = "✓ Updated";
     } catch (_) {
       if (fetchBtn) fetchBtn.textContent = "Failed";
     } finally {
-      const timerWin = (root.ownerDocument?.defaultView || win || (typeof window !== "undefined" ? window : null));
+      const timerWin = (root.ownerDocument?.defaultView || (typeof Zotero !== "undefined" && Zotero.getMainWindow ? Zotero.getMainWindow() : null) || (typeof window !== "undefined" ? window : null));
       if (timerWin) timerWin.setTimeout(() => {
         if (fetchBtn) fetchBtn.textContent = "↻ Fetch Models";
       }, 2500);
@@ -4209,7 +5306,6 @@ Zotero.AcademicLens = {
       const model = Zotero.Prefs.get("extensions.academic-lens.model");
       const tok   = Zotero.Prefs.get("extensions.academic-lens.maxTokens");
       const absOnly = Zotero.Prefs.get("extensions.academic-lens.abstractOnly");
-      const activeIdx = Zotero.Prefs.get("extensions.academic-lens.activeIndexName");
       if (ep)    this.endpoint   = ep;
       else if (!this.endpoint) this.endpoint = this.DEFAULT_ENDPOINT;
       if (model) this.modelName  = model;
@@ -4217,7 +5313,6 @@ Zotero.AcademicLens = {
       if (tok)   this.maxTokens  = parseInt(tok, 10) || this.DEFAULT_MAX_TOKENS;
       else if (!this.maxTokens) this.maxTokens = this.DEFAULT_MAX_TOKENS;
       if (typeof absOnly === "boolean") this.abstractOnly = absOnly;
-      if (typeof activeIdx === "string") this.activeIndexName = activeIdx;
     } catch (_) {}
   },
 

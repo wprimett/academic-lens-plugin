@@ -9,12 +9,21 @@ document.addEventListener("command", (event) => {
     return;
   }
 
+  let zoteroObj = (typeof Zotero !== "undefined" && Zotero) || window.opener?.Zotero || window.Zotero || null;
+  if (!zoteroObj) {
+    try {
+      if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.importESModule === "function") {
+        zoteroObj = ChromeUtils.importESModule("chrome://zotero/content/zotero.mjs")?.Zotero || null;
+      }
+    } catch (_) {}
+  }
+
   try {
-    const al = (typeof Zotero !== "undefined" && Zotero.AcademicLens) || window.opener?.Zotero?.AcademicLens;
+    const al = zoteroObj?.AcademicLens || window.opener?.Zotero?.AcademicLens;
     if (al && typeof al.openSettingsWindow === "function") {
       al.openSettingsWindow(window);
     }
   } catch (err) {
-    if (typeof Zotero !== "undefined") Zotero.logError(err);
+    if (zoteroObj && typeof zoteroObj.logError === "function") zoteroObj.logError(err);
   }
 });

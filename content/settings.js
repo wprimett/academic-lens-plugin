@@ -4,9 +4,24 @@
  * Loaded as chrome://academic-lens/content/settings.js in settings.xhtml
  */
 
-var { Zotero } = (typeof ChromeUtils !== "undefined" && ChromeUtils.importESModule)
-  ? ChromeUtils.importESModule("chrome://zotero/content/zotero.mjs")
-  : { Zotero: window.opener?.Zotero || window.Zotero };
+var Zotero = (function resolveZoteroForSettings() {
+  try {
+    if (typeof ChromeUtils !== "undefined" && typeof ChromeUtils.importESModule === "function") {
+      var mod = ChromeUtils.importESModule("chrome://zotero/content/zotero.mjs");
+      if (mod && mod.Zotero) return mod.Zotero;
+    }
+  } catch (_) {}
+  if (window.opener && window.opener.Zotero) return window.opener.Zotero;
+  if (window.Zotero) return window.Zotero;
+  try {
+    if (typeof Components !== "undefined" && Components.classes && Components.classes["@zotero.org/Zotero;1"]) {
+      return Components.classes["@zotero.org/Zotero;1"]
+        .getService(Components.interfaces.nsISupports)
+        .wrappedJSObject;
+    }
+  } catch (_) {}
+  return null;
+})();
 
 (function () {
   "use strict";
@@ -107,27 +122,44 @@ var { Zotero } = (typeof ChromeUtils !== "undefined" && ChromeUtils.importESModu
     }
   }
 
-  async function testEndpoint() {
+  var _pollTimer = null;
+  var _testInFlight = false;
+
+  async function testEndpoint(opts) {
+    var silent = Boolean(opts && opts.silent);
+    if (silent && _testInFlight) return;
+
     var ep = val("s-endpoint").trim().replace(/\/+$/, "");
     var btn = el("s-test-btn");
     if (!ep || !/^https?:\/\/.+/.test(ep)) {
-      status("s-endpoint-status", "error", "Please enter a valid URL first.");
+      if (!silent) {
+        status("s-endpoint-status", "error", "Please enter a valid URL first.");
+      }
       return;
     }
-    status("s-endpoint-status", "info", "Connecting…");
-    if (btn) { btn.textContent = "…"; btn.disabled = true; }
+    if (!silent) {
+      status("s-endpoint-status", "info", "Connecting…");
+      if (btn) { btn.textContent = "…"; btn.disabled = true; }
+    }
+
+    _testInFlight = true;
+    var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    var timeoutId = ctrl ? window.setTimeout(function () { try { ctrl.abort(); } catch (_) {} }, 4000) : null;
 
     try {
-      var r = await fetch(ep + "/v1/models", { method: "GET" });
+      var r = await fetch(ep + "/v1/models", { method: "GET", signal: ctrl ? ctrl.signal : undefined });
       if (!r.ok) throw new Error("HTTP " + r.status);
       var json = await r.json();
       var count = (json && json.data) ? json.data.length : 0;
       status("s-endpoint-status", "success",
         "✓ Connected — " + count + " model" + (count !== 1 ? "s" : "") + " available");
     } catch (e) {
-      status("s-endpoint-status", "error", "✗ Unreachable: " + e.message);
+      var msg = (e && e.name === "AbortError") ? "Connection timed out" : (e ? e.message : String(e));
+      status("s-endpoint-status", "error", "✗ Unreachable: " + msg);
     } finally {
-      if (btn) { btn.textContent = "Test Connection"; btn.disabled = false; }
+      if (timeoutId) window.clearTimeout(timeoutId);
+      _testInFlight = false;
+      if (!silent && btn) { btn.textContent = "Test Connection"; btn.disabled = false; }
     }
   }
 
@@ -298,11 +330,26 @@ var { Zotero } = (typeof ChromeUtils !== "undefined" && ChromeUtils.importESModu
       }
     });
 
-    el("s-test-btn")?.addEventListener("click", testEndpoint);
+    el("s-test-btn")?.addEventListener("click", function () { testEndpoint({ silent: false }); });
     el("s-fetch-btn")?.addEventListener("click", fetchModels);
     el("s-open-indexes-btn")?.addEventListener("click", openIndexesLocation);
     el("s-save-btn")?.addEventListener("click", save);
     el("s-reset-btn")?.addEventListener("click", reset);
+
+    // Test endpoint immediately after load and poll every 5 seconds while Settings is open
+    window.setTimeout(function () { testEndpoint({ silent: true }); }, 250);
+    _pollTimer = window.setInterval(function () {
+      var epEl = el("s-endpoint");
+      if (epEl && document.activeElement === epEl) return;
+      testEndpoint({ silent: true });
+    }, 5000);
+
+    window.addEventListener("unload", function () {
+      if (_pollTimer) {
+        window.clearInterval(_pollTimer);
+        _pollTimer = null;
+      }
+    }, { once: true });
 
     window.addEventListener("keydown", function (e) {
       if (e.key === "Escape" || ((e.metaKey || e.ctrlKey) && e.key === "w")) {
