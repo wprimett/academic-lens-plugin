@@ -1,6 +1,6 @@
 {
   "name": "academic-lens-zotero",
-  "version": "1.3.0-alpha",
+  "version": "1.3.1-alpha",
   "description": "Academic Lens: Local AI Research Assistant for Zotero powered by Qwen",
   "type": "module",
   "scripts": {

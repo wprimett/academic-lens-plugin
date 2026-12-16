@@ -54,13 +54,14 @@ Zotero.AcademicLens = {
   abstractOnly: false,
 
   // State
-  addonVersion: "1.3.0-alpha",
+  addonVersion: "1.3.1-alpha",
   ENDPOINT_POLL_INTERVAL_MS: 5000,
   rootURI: null,
   windows: new Map(),      // win → { isOpen: boolean, isMaximized: boolean }
   selectedDocuments: [],   // [{ id, title, authors, year, abstract, url, display, hasPdf, isExtracting, fullText, txtPath }]
   savedIndexes: new Map(), // name → { name, binPath, chunksPath, dim, ntotal, paperCount, docsSummary, embedMode, embedModel, createdAt, texts, metas, vectors }
-  activeIndexName: "",     // selected FAISS index name for next prompt ("" = No index)
+  activeIndexName: "",     // selected search index name for next prompt ("" = No index)
+  expandedIndexName: "",   // index currently shown in the Index Contents column
   sessionId: "",           // unique session identifier for JSON export/import
   sessionLogs: [],         // [{ type: "chat", session_id, msg_id, timestamp, query, response, sources }]
   chatHistory: [],         // [{ role, content }]
@@ -359,8 +360,8 @@ Zotero.AcademicLens = {
       if (!win.document.getElementById("context-academic-lens-index-items")) {
         const miIdx = win.document.createXULElement("menuitem");
         miIdx.setAttribute("id", "context-academic-lens-index-items");
-        miIdx.setAttribute("label", "Create Academic Lens FAISS Index from Selected Item(s)");
-        miIdx.label = "Create Academic Lens FAISS Index from Selected Item(s)";
+        miIdx.setAttribute("label", "Create Academic Lens Search Index from Selected Item(s)");
+        miIdx.label = "Create Academic Lens Search Index from Selected Item(s)";
         miIdx.addEventListener("command", async () => {
           const selected = win.ZoteroPane?.getSelectedItems();
           if (selected && selected.length > 0) {
@@ -380,8 +381,8 @@ Zotero.AcademicLens = {
       if (!win.document.getElementById("context-academic-lens-index-collection")) {
         const miColIdx = win.document.createXULElement("menuitem");
         miColIdx.setAttribute("id", "context-academic-lens-index-collection");
-        miColIdx.setAttribute("label", "Create Academic Lens FAISS Index from Collection");
-        miColIdx.label = "Create Academic Lens FAISS Index from Collection";
+        miColIdx.setAttribute("label", "Create Academic Lens Search Index from Collection");
+        miColIdx.label = "Create Academic Lens Search Index from Collection";
         miColIdx.addEventListener("command", async () => {
           const cols = this.getSelectedCollectionsFromPane(win);
           if (cols.length > 0) {
@@ -582,7 +583,7 @@ Zotero.AcademicLens = {
         <div class="al-msg-header">
           <span>Academic Lens</span>
         </div>
-        <div class="al-msg-content">Welcome to <b>Academic Lens</b>. Drag or select papers from your library to query specific sources, save them as a reusable <b>FAISS index</b>, or enter keywords below with no papers selected for fast library search (<b>1–3 matching papers</b>).</div>
+        <div class="al-msg-content">Welcome to <b>Academic Lens</b>. Drag or select papers from your library to query specific sources, save them as a reusable <b>search index</b>, or enter keywords below with no papers selected for fast library search (<b>1–3 matching papers</b>).</div>
       </div>
     `;
   },
@@ -646,50 +647,58 @@ Zotero.AcademicLens = {
         <div class="al-conn-warning" id="al-cfg-warning"></div>
       </div>
 
-      <div class="al-context-section" style="padding:9px 14px;border-bottom:1px solid #2c2c34;background:#18181c;flex-shrink:0;display:flex;flex-direction:column;gap:7px;">
-        <div class="al-context-header" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <span class="al-context-title" style="font-size:11px;font-weight:500;color:#ffffff;">Selected Sources (<span id="al-doc-count">0</span>)</span>
-            <span id="al-btn-create-index" role="button" tabindex="0"
-              style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:4px;font-size:10.5px;font-weight:500;cursor:pointer;user-select:none;white-space:nowrap;border:1px solid #52525e;background:#3a3a44;color:#ffffff;"
-              title="Build and save a FAISS index from selected papers or collection">+ Create New Index</span>
+      <!-- ── Two-Column Region: Selected Sources (left) & Index Contents (right) ── -->
+      <div class="al-sources-columns" id="al-sources-columns"
+        style="display:flex;flex-direction:row;align-items:stretch;border-bottom:1px solid #2c2c34;background:#18181c;flex-shrink:0;width:100%;box-sizing:border-box;overflow:hidden;">
+
+        <div class="al-context-section al-col-selected" id="al-col-selected"
+          style="flex:1 1 50%;min-width:0;padding:9px 10px 9px 14px;background:#18181c;border-bottom:none;display:flex;flex-direction:column;gap:7px;box-sizing:border-box;">
+          <div class="al-context-header" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="al-context-title" style="font-size:11px;font-weight:500;color:#ffffff;">Selected Sources (<span id="al-doc-count">0</span>)</span>
+              <span id="al-btn-create-index" role="button" tabindex="0"
+                style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:4px;font-size:10.5px;font-weight:500;cursor:pointer;user-select:none;white-space:nowrap;border:1px solid #52525e;background:#3a3a44;color:#ffffff;"
+                title="Build and save a search index from selected papers or collection">+ Create New Index</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+              <span class="al-btn-dev-toggle ${this.abstractOnly ? "active" : ""}" id="al-btn-abstract-only"
+                role="button" tabindex="0"
+                aria-pressed="${this.abstractOnly ? "true" : "false"}"
+                style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:4px;font-size:10.5px;font-weight:500;cursor:pointer;user-select:none;white-space:nowrap;border:1px solid #484854;background:${this.abstractOnly ? "#44444e" : "#32323a"};color:#ffffff;"
+                title="Developer toggle: when active, queries only use item abstracts and ignore extracted PDF text">${this.abstractOnly ? "Abstract-Only: ON" : "Mode: PDF + Abstract"}</span>
+              <button class="al-btn al-btn-secondary al-btn-xs" id="al-btn-clear-sources" title="Clear all selected sources">Clear</button>
+              <button class="al-btn al-btn-secondary al-btn-sm" id="al-btn-add-selected">+ Add Selected</button>
+            </div>
           </div>
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <span class="al-btn-dev-toggle ${this.abstractOnly ? "active" : ""}" id="al-btn-abstract-only"
-              role="button" tabindex="0"
-              aria-pressed="${this.abstractOnly ? "true" : "false"}"
-              style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:4px;font-size:10.5px;font-weight:500;cursor:pointer;user-select:none;white-space:nowrap;border:1px solid #484854;background:${this.abstractOnly ? "#44444e" : "#32323a"};color:#ffffff;"
-              title="Developer toggle: when active, queries only use item abstracts and ignore extracted PDF text">${this.abstractOnly ? "Abstract-Only: ON" : "Mode: PDF + Abstract"}</span>
-            <button class="al-btn al-btn-secondary al-btn-xs" id="al-btn-clear-sources" title="Clear all selected sources">Clear</button>
-            <button class="al-btn al-btn-secondary al-btn-sm" id="al-btn-add-selected">+ Add Selected</button>
+
+          <div class="al-index-progress-wrap" id="al-index-progress-wrap" style="display:none;" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="al-index-progress-meta">
+              <span class="al-index-progress-label" id="al-index-progress-label">Building index…</span>
+              <span class="al-index-progress-pct" id="al-index-progress-pct">0%</span>
+            </div>
+            <div class="al-index-progress-track">
+              <div class="al-index-progress-fill" id="al-index-progress-fill" style="width:0%;"></div>
+            </div>
           </div>
+
+          <div class="al-drop-zone" id="al-drop-zone">
+            Drag papers, a Collection, or a Sub-Collection here (or right-click to build search index)
+          </div>
+          <div class="al-doc-list" id="al-doc-list"></div>
         </div>
 
-        <div class="al-index-progress-wrap" id="al-index-progress-wrap" style="display:none;" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-          <div class="al-index-progress-meta">
-            <span class="al-index-progress-label" id="al-index-progress-label">Building index…</span>
-            <span class="al-index-progress-pct" id="al-index-progress-pct">0%</span>
+        <!-- ── Column 2: Expanded Saved Index Contents ─────────────── -->
+        <div class="al-index-contents-panel al-col-index-contents" id="al-index-contents-panel"
+          style="display:none;flex:1 1 50%;min-width:0;flex-direction:column;gap:6px;padding:9px 14px 9px 10px;background:#1a1a21;border-left:1px solid #2c2c34;max-height:225px;overflow:hidden;box-sizing:border-box;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span id="al-index-contents-title" style="font-size:11px;font-weight:600;color:#7bc09d;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Index Contents</span>
+            <span id="al-btn-close-index-contents" role="button" tabindex="0" title="Close index contents" aria-label="Close index contents"
+              style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:4px;background:#32323a;border:1px solid #484854;color:#ffffff;font-size:11px;cursor:pointer;user-select:none;flex-shrink:0;">✕</span>
           </div>
-          <div class="al-index-progress-track">
-            <div class="al-index-progress-fill" id="al-index-progress-fill" style="width:0%;"></div>
-          </div>
+          <div id="al-index-contents-meta" style="font-size:10px;color:#9a9aaa;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
+          <div id="al-index-contents-list" style="display:flex;flex-direction:column;gap:4px;overflow-y:auto;max-height:145px;padding-right:2px;"></div>
         </div>
 
-        <div class="al-drop-zone" id="al-drop-zone">
-          Drag papers, a Collection, or a Sub-Collection here (or right-click to build FAISS index)
-        </div>
-        <div class="al-doc-list" id="al-doc-list"></div>
-      </div>
-
-      <!-- ── Expanded Saved Index Contents Panel (separate from Selected Sources) ── -->
-      <div class="al-index-contents-panel" id="al-index-contents-panel" style="display:none;flex-direction:column;gap:6px;padding:8px 14px;background:#1a1a21;border-bottom:1px solid #2c2c34;flex-shrink:0;max-height:215px;overflow:hidden;box-sizing:border-box;">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <span id="al-index-contents-title" style="font-size:11px;font-weight:600;color:#7bc09d;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Index Contents</span>
-          <span id="al-btn-close-index-contents" role="button" tabindex="0" title="Close index contents" aria-label="Close index contents"
-            style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:4px;background:#32323a;border:1px solid #484854;color:#ffffff;font-size:11px;cursor:pointer;user-select:none;flex-shrink:0;">✕</span>
-        </div>
-        <div id="al-index-contents-meta" style="font-size:10px;color:#9a9aaa;"></div>
-        <div id="al-index-contents-list" style="display:flex;flex-direction:column;gap:4px;overflow-y:auto;max-height:140px;padding-right:2px;"></div>
       </div>
 
       <div class="al-messages-area" id="al-messages-area">
@@ -710,21 +719,24 @@ Zotero.AcademicLens = {
         <div class="al-index-dropdown-wrap" id="al-index-dropdown-wrap" style="position:relative;width:100%;box-sizing:border-box;">
           <div class="al-index-dropdown-trigger" id="al-index-dropdown-trigger" role="button" tabindex="0" aria-haspopup="listbox" aria-expanded="false"
             style="display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:5px 9px;background:#24242b;border:1px solid #3a3a44;border-radius:5px;cursor:pointer;user-select:none;box-sizing:border-box;"
-            title="Click to select a previously built index or No index. Right-click to expand index contents.">
-            <span class="al-index-dropdown-text" id="al-index-dropdown-text" style="font-size:11px;font-weight:500;color:#7bc09d;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Active Index: No index</span>
+            title="Click to select a previously built index or No index. Right-click to expand, rename, or remove index.">
+            <span class="al-index-dropdown-text" id="al-index-dropdown-text" style="font-size:11px;font-weight:500;color:#7bc09d;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">No index selected</span>
             <span class="al-index-dropdown-caret" id="al-index-dropdown-caret" aria-hidden="true" style="font-size:10px;color:#c6c6d2;flex-shrink:0;">▾</span>
           </div>
           <div class="al-index-dropdown-menu" id="al-index-dropdown-menu" role="listbox"
             style="display:none;flex-direction:column;gap:2px;position:absolute;left:0;right:0;bottom:calc(100% + 4px);z-index:9999;max-height:200px;overflow-y:auto;background:#1e1e25;border:1px solid #484854;border-radius:5px;box-shadow:0 6px 18px rgba(0,0,0,0.55);padding:4px;box-sizing:border-box;"></div>
         </div>
         <textarea class="al-textarea" id="al-input-query" placeholder="Ask about selected papers, or enter keywords for fast library search… (Enter to send)" rows="2"></textarea>
-        <div class="al-composer-actions">
-          <div class="al-action-group">
-            <button class="al-btn al-btn-secondary" id="al-btn-clear-chat" title="Clear conversation">Clear</button>
-            <button class="al-btn al-btn-secondary" id="al-btn-save-session" title="Export chat session and sources as JSON">Save Session</button>
-            <button class="al-btn al-btn-secondary" id="al-btn-load-session" title="Import a previously saved JSON session">Load Session</button>
+        <div class="al-composer-actions" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;width:100%;box-sizing:border-box;">
+          <div class="al-action-group" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="al-btn al-btn-secondary" id="al-btn-clear-chat" role="button" tabindex="0" title="Clear conversation"
+              style="display:inline-flex;align-items:center;justify-content:center;padding:5px 10px;background:#32323a;border:1px solid #484854;border-radius:4px;color:#ffffff;font-size:11.5px;font-weight:500;cursor:pointer;user-select:none;white-space:nowrap;line-height:1.2;box-sizing:border-box;">Clear</span>
+            <span class="al-btn al-btn-secondary" id="al-btn-save-session" role="button" tabindex="0" title="Export chat session and sources as JSON"
+              style="display:inline-flex;align-items:center;justify-content:center;padding:5px 10px;background:#32323a;border:1px solid #484854;border-radius:4px;color:#ffffff;font-size:11.5px;font-weight:500;cursor:pointer;user-select:none;white-space:nowrap;line-height:1.2;box-sizing:border-box;">Save Session</span>
+            <span class="al-btn al-btn-secondary" id="al-btn-load-session" role="button" tabindex="0" title="Import a previously saved JSON session"
+              style="display:inline-flex;align-items:center;justify-content:center;padding:5px 10px;background:#32323a;border:1px solid #484854;border-radius:4px;color:#ffffff;font-size:11.5px;font-weight:500;cursor:pointer;user-select:none;white-space:nowrap;line-height:1.2;box-sizing:border-box;">Load Session</span>
           </div>
-          <div class="al-action-group">
+          <div class="al-action-group" style="display:flex;align-items:center;gap:6px;">
             <button id="send-btn" title="Send question (Enter)">Send</button>
           </div>
         </div>
@@ -1150,20 +1162,37 @@ Zotero.AcademicLens = {
       }
     });
 
-    clearBtn?.addEventListener("click", () => {
+    const handleClearChat = () => {
       const area = root.querySelector("#al-messages-area");
       if (area) area.innerHTML = "";
       this.chatHistory = [];
       this.sessionLogs = [];
       this.sessionId = this.generateSessionId();
+    };
+    clearBtn?.addEventListener("click", handleClearChat);
+    clearBtn?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        handleClearChat();
+      }
     });
 
-    saveSessionBtn?.addEventListener("click", () => {
-      this.saveSession(win, root);
+    const handleSaveSession = () => this.saveSession(win, root);
+    saveSessionBtn?.addEventListener("click", handleSaveSession);
+    saveSessionBtn?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        handleSaveSession();
+      }
     });
 
-    loadSessionBtn?.addEventListener("click", () => {
-      this.loadSession(win, root);
+    const handleLoadSession = () => this.loadSession(win, root);
+    loadSessionBtn?.addEventListener("click", handleLoadSession);
+    loadSessionBtn?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        handleLoadSession();
+      }
     });
   },
 
@@ -3202,37 +3231,66 @@ Zotero.AcademicLens = {
 
     ctxMenu.innerHTML = "";
 
-    const expandItem = doc.createElement("div");
-    expandItem.className = "al-index-context-item" + (hasIndex ? "" : " disabled");
-    expandItem.setAttribute("role", "menuitem");
-    expandItem.style.cssText = `display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 9px;border-radius:4px;font-size:11px;color:${hasIndex ? "#ffffff" : "#7c7c8c"};cursor:${hasIndex ? "pointer" : "default"};user-select:none;`;
-    expandItem.textContent = hasIndex
-      ? "Expand index contents"
-      : "Expand index contents (no index selected)";
+    const closeDropdownAndCtx = () => {
+      this.hideIndexContextMenu(root);
+      const menuEl = root.querySelector("#al-index-dropdown-menu");
+      const trigger = root.querySelector("#al-index-dropdown-trigger");
+      const caretEl = root.querySelector("#al-index-dropdown-caret");
+      if (menuEl) {
+        menuEl.classList.remove("open");
+        menuEl.style.display = "none";
+      }
+      trigger?.classList.remove("open");
+      trigger?.setAttribute("aria-expanded", "false");
+      if (caretEl) caretEl.textContent = "▾";
+    };
+
+    const addMenuItem = (label, enabled, onClick, isDanger = false) => {
+      const item = doc.createElement("div");
+      item.className = "al-index-context-item" + (!enabled ? " disabled" : (isDanger ? " danger" : ""));
+      item.setAttribute("role", "menuitem");
+      const baseColor = !enabled ? "#7c7c8c" : (isDanger ? "#e09191" : "#ffffff");
+      item.style.cssText = `display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 9px;border-radius:4px;font-size:11px;color:${baseColor};cursor:${enabled ? "pointer" : "default"};user-select:none;white-space:nowrap;`;
+      item.textContent = label;
+
+      if (enabled && typeof onClick === "function") {
+        item.addEventListener("mouseenter", () => {
+          item.style.background = isDanger ? "#3d282b" : "#32323a";
+          if (isDanger) item.style.color = "#ffffff";
+        });
+        item.addEventListener("mouseleave", () => {
+          item.style.background = "transparent";
+          item.style.color = baseColor;
+        });
+        item.addEventListener("click", async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          closeDropdownAndCtx();
+          await onClick();
+        });
+      }
+      ctxMenu.appendChild(item);
+    };
+
+    addMenuItem(
+      hasIndex ? "Expand index contents" : "Expand index contents (no index selected)",
+      hasIndex,
+      () => this.showIndexContents(targetName, win, root)
+    );
 
     if (hasIndex) {
-      expandItem.addEventListener("mouseenter", () => { expandItem.style.background = "#32323a"; });
-      expandItem.addEventListener("mouseleave", () => { expandItem.style.background = "transparent"; });
-      expandItem.addEventListener("click", async (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.hideIndexContextMenu(root);
-        // Also close the index dropdown menu if open
-        const menuEl = root.querySelector("#al-index-dropdown-menu");
-        const trigger = root.querySelector("#al-index-dropdown-trigger");
-        const caretEl = root.querySelector("#al-index-dropdown-caret");
-        if (menuEl) {
-          menuEl.classList.remove("open");
-          menuEl.style.display = "none";
-        }
-        trigger?.classList.remove("open");
-        trigger?.setAttribute("aria-expanded", "false");
-        if (caretEl) caretEl.textContent = "▾";
-        await this.showIndexContents(targetName, win, root);
-      });
+      addMenuItem(
+        "Rename index",
+        true,
+        () => this.renameSavedIndex(targetName, win, root)
+      );
+      addMenuItem(
+        "Remove index",
+        true,
+        () => this.removeSavedIndex(targetName, win, root),
+        true
+      );
     }
-
-    ctxMenu.appendChild(expandItem);
 
     // Position menu at cursor while clamping inside the window viewport
     ctxMenu.style.display = "block";
@@ -3240,14 +3298,222 @@ Zotero.AcademicLens = {
     const vh = win?.innerHeight || 600;
     const rect = ctxMenu.getBoundingClientRect();
     const menuW = rect.width || 185;
-    const menuH = rect.height || 34;
+    const menuH = rect.height || 90;
     const left = Math.max(6, Math.min(event.clientX, vw - menuW - 8));
     const top  = Math.max(6, Math.min(event.clientY, vh - menuH - 8));
     ctxMenu.style.left = `${left}px`;
     ctxMenu.style.top  = `${top}px`;
   },
 
+  async renameSavedIndex(oldName, win = null, root = null) {
+    try {
+      const targetOld = String(oldName || "").trim();
+      if (!targetOld) return;
+
+      if (!this.savedIndexes.has(targetOld)) {
+        await this.loadSavedIndexesFromDisk();
+      }
+      const entry = this.savedIndexes.get(targetOld);
+      if (!entry) {
+        this._alert(win, `Could not find saved index "${targetOld}".`);
+        return;
+      }
+
+      const rawNew = this._prompt(
+        win,
+        "Rename Search Index",
+        `Enter a new basename for index "${targetOld}":`,
+        targetOld
+      );
+      if (rawNew === null) return; // User cancelled
+
+      const trimmedNew = String(rawNew).trim();
+      if (!trimmedNew) {
+        this._alert(win, "Index name cannot be empty.");
+        return;
+      }
+
+      const newName = this.sanitizeIndexName(trimmedNew);
+      if (newName === targetOld) return;
+
+      if (this.savedIndexes.has(newName)) {
+        this._alert(win, `An index named "${newName}" already exists. Please choose a different name.`);
+        return;
+      }
+
+      const indexesDir = await this.getIndexesDir();
+      const newBinFile    = newName === "faiss_index" ? "faiss_index.bin" : `${newName}.bin`;
+      const newChunksFile = newName === "faiss_index" ? "chunks_data.pkl" : `${newName}.pkl`;
+
+      const joinPath = (dir, file) => (typeof PathUtils !== "undefined" && PathUtils.join)
+        ? PathUtils.join(dir, file)
+        : `${dir}/${file}`;
+
+      const newBinPath    = indexesDir ? joinPath(indexesDir, newBinFile) : newBinFile;
+      const newChunksPath = indexesDir ? joinPath(indexesDir, newChunksFile) : newChunksFile;
+
+      // 1. Rename binary vector file (.bin) on disk
+      if (entry.binPath && entry.binPath !== newBinPath) {
+        try {
+          if (typeof IOUtils !== "undefined" && IOUtils.exists && await IOUtils.exists(entry.binPath)) {
+            await IOUtils.move(entry.binPath, newBinPath);
+          } else if (Zotero.File?.pathToFile) {
+            const oldBinFile = Zotero.File.pathToFile(entry.binPath);
+            if (oldBinFile && oldBinFile.exists()) {
+              oldBinFile.moveTo(oldBinFile.parent, newBinFile);
+            }
+          }
+        } catch (binErr) {
+          Zotero.debug("[AcademicLens] Rename binary file warning: " + binErr);
+        }
+      }
+
+      // 2. Rewrite metadata file (.pkl) with updated "name" at the new path and remove old file
+      try {
+        let payload = null;
+        if (entry.chunksPath) {
+          try {
+            let rawJson = "";
+            if (typeof IOUtils !== "undefined" && IOUtils.readUTF8 && await IOUtils.exists(entry.chunksPath)) {
+              rawJson = await IOUtils.readUTF8(entry.chunksPath);
+            } else if (Zotero.File?.getContentsAsync) {
+              rawJson = await Zotero.File.getContentsAsync(entry.chunksPath);
+            }
+            if (rawJson) payload = JSON.parse(rawJson);
+          } catch (_) {}
+        }
+
+        if (!payload || typeof payload !== "object") {
+          payload = {
+            name: newName,
+            createdAt: entry.createdAt || new Date().toISOString(),
+            dim: entry.dim || 512,
+            ntotal: entry.ntotal || (entry.texts ? entry.texts.length : 0),
+            paperCount: entry.paperCount || (entry.docsSummary ? entry.docsSummary.length : 0),
+            chunkSize: this.DEFAULT_CHUNK_SIZE || 256,
+            chunkOverlap: this.DEFAULT_CHUNK_OVERLAP || 50,
+            embedMode: entry.embedMode || "local",
+            embedModel: entry.embedModel || "local-512",
+            docsSummary: entry.docsSummary || [],
+            texts: entry.texts || [],
+            metas: entry.metas || []
+          };
+        } else {
+          payload.name = newName;
+        }
+
+        if (indexesDir) {
+          if (typeof IOUtils !== "undefined" && IOUtils.writeUTF8) {
+            await IOUtils.writeUTF8(newChunksPath, JSON.stringify(payload));
+          } else if (Zotero.File?.putContentsAsync) {
+            await Zotero.File.putContentsAsync(Zotero.File.pathToFile(newChunksPath), JSON.stringify(payload));
+          }
+
+          if (entry.chunksPath && entry.chunksPath !== newChunksPath) {
+            try {
+              if (typeof IOUtils !== "undefined" && IOUtils.remove) {
+                await IOUtils.remove(entry.chunksPath, { ignoreAbsent: true });
+              } else if (Zotero.File?.pathToFile) {
+                const oldChunksFile = Zotero.File.pathToFile(entry.chunksPath);
+                if (oldChunksFile && oldChunksFile.exists()) oldChunksFile.remove(false);
+              }
+            } catch (_) {}
+          }
+        }
+      } catch (metaErr) {
+        Zotero.debug("[AcademicLens] Rename metadata file warning: " + metaErr);
+      }
+
+      // 3. Update in-memory state & UI
+      this.savedIndexes.delete(targetOld);
+      entry.name = newName;
+      entry.binPath = newBinPath;
+      entry.chunksPath = newChunksPath;
+      this.savedIndexes.set(newName, entry);
+
+      if (this.activeIndexName === targetOld) {
+        this.activeIndexName = newName;
+        this.saveSettings();
+      }
+
+      this.renderIndexDropdowns(`Renamed index "${targetOld}" to "${newName}".`, "success");
+      if (this.expandedIndexName === targetOld) {
+        this.expandedIndexName = newName;
+        await this.showIndexContents(newName, win, root);
+      }
+
+      if (win?.setTimeout) {
+        win.setTimeout(() => this.setIndexStatus(root, "", ""), 3500);
+      }
+      Zotero.debug(`[AcademicLens] Renamed saved index "${targetOld}" -> "${newName}"`);
+    } catch (err) {
+      Zotero.debug("[AcademicLens] renameSavedIndex error: " + err);
+      this._alert(win, "Failed to rename index: " + (err?.message || err));
+    }
+  },
+
+  async removeSavedIndex(indexName, win = null, root = null) {
+    try {
+      const targetName = String(indexName || "").trim();
+      if (!targetName) return;
+
+      if (!this.savedIndexes.has(targetName)) {
+        await this.loadSavedIndexesFromDisk();
+      }
+      const entry = this.savedIndexes.get(targetName);
+      if (!entry) {
+        this._alert(win, `Could not find saved index "${targetName}".`);
+        return;
+      }
+
+      const confirmed = this._confirm(
+        win,
+        "Remove Search Index",
+        `Delete saved index "${targetName}" and remove its files from disk?`
+      );
+      if (!confirmed) return;
+
+      const deleteFile = async (filePath) => {
+        if (!filePath) return;
+        try {
+          if (typeof IOUtils !== "undefined" && IOUtils.remove) {
+            await IOUtils.remove(filePath, { ignoreAbsent: true });
+          } else if (Zotero.File?.pathToFile) {
+            const f = Zotero.File.pathToFile(filePath);
+            if (f && f.exists()) f.remove(false);
+          }
+        } catch (delErr) {
+          Zotero.debug(`[AcademicLens] Delete file warning (${filePath}): ${delErr}`);
+        }
+      };
+
+      await deleteFile(entry.binPath);
+      await deleteFile(entry.chunksPath);
+
+      this.savedIndexes.delete(targetName);
+
+      if (this.activeIndexName === targetName) {
+        this.activeIndexName = "";
+        this.saveSettings();
+      }
+      if (this.expandedIndexName === targetName) {
+        this.expandedIndexName = "";
+        this.hideIndexContents();
+      }
+
+      this.renderIndexDropdowns(`Removed index "${targetName}".`, "info");
+      if (win?.setTimeout) {
+        win.setTimeout(() => this.setIndexStatus(root, "", ""), 3500);
+      }
+      Zotero.debug(`[AcademicLens] Removed saved index "${targetName}"`);
+    } catch (err) {
+      Zotero.debug("[AcademicLens] removeSavedIndex error: " + err);
+      this._alert(win, "Failed to remove index: " + (err?.message || err));
+    }
+  },
+
   hideIndexContents(root = null) {
+    this.expandedIndexName = "";
     const hidePanel = (panel) => {
       if (!panel) return;
       panel.style.display = "none";
@@ -3274,6 +3540,8 @@ Zotero.AcademicLens = {
       this.setIndexStatus(root, `Could not find saved index "${targetName}".`, "error");
       return;
     }
+
+    this.expandedIndexName = entry.name;
 
     // Count chunks per paper from entry.metas and reconstruct paper list if docsSummary is absent
     const chunkCounts = new Map();
@@ -3424,14 +3692,14 @@ Zotero.AcademicLens = {
             const pCount = activeEntry.paperCount || (activeEntry.docsSummary ? activeEntry.docsSummary.length : 0);
             textEl.textContent = `Active Index: ${activeEntry.name} (${pCount} paper${pCount === 1 ? "" : "s"}, ${activeEntry.ntotal || 0} chunks)`;
           } else {
-            textEl.textContent = "Active Index: No index";
+            textEl.textContent = "No index selected";
           }
         }
 
         if (trigger) {
           trigger.title = activeEntry
-            ? `Active Index: ${activeEntry.name}. Click to switch index or choose "No index". Right-click to expand index contents.`
-            : `Active Index: No index (queries will not use an index). Click to choose a previously built index.`;
+            ? `Active Index: ${activeEntry.name}. Click to switch index or choose "No index". Right-click to expand, rename, or remove index.`
+            : `No index selected (queries will not use an index). Click to choose a previously built index.`;
         }
 
         if (menuEl && doc) {
@@ -3453,7 +3721,7 @@ Zotero.AcademicLens = {
             item.setAttribute("tabindex", "0");
             item.style.cssText = `display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:4px;font-size:11px;color:${isSelected ? "#7bc09d" : "#ffffff"};background:${isSelected ? "#2c3832" : "transparent"};font-weight:${isSelected ? "500" : "400"};cursor:pointer;user-select:none;`;
             if (value) {
-              item.title = `Click to activate "${label}". Right-click to expand index contents.`;
+              item.title = `Click to activate "${label}". Right-click to expand, rename, or remove index.`;
             }
 
             item.addEventListener("mouseenter", () => {
@@ -5343,13 +5611,43 @@ Zotero.AcademicLens = {
     }
   },
 
-  /* Helper: cross-platform alert */
+  /* Helper: cross-platform alert, prompt & confirm */
   _alert(win, msg) {
     try {
       win.alert(msg);
     } catch (_) {
       Zotero.debug("[AcademicLens] Alert: " + msg);
     }
+  },
+
+  _prompt(win, title, text, defaultValue = "") {
+    try {
+      if (typeof Services !== "undefined" && Services.prompt && typeof Services.prompt.prompt === "function") {
+        const input = { value: String(defaultValue || "") };
+        const ok = Services.prompt.prompt(win, title, text, input, null, {});
+        return ok ? input.value : null;
+      }
+    } catch (_) {}
+    try {
+      if (win && typeof win.prompt === "function") {
+        return win.prompt(text, defaultValue);
+      }
+    } catch (_) {}
+    return null;
+  },
+
+  _confirm(win, title, text) {
+    try {
+      if (typeof Services !== "undefined" && Services.prompt && typeof Services.prompt.confirm === "function") {
+        return Services.prompt.confirm(win, title, text);
+      }
+    } catch (_) {}
+    try {
+      if (win && typeof win.confirm === "function") {
+        return win.confirm(text);
+      }
+    } catch (_) {}
+    return false;
   }
 };
 

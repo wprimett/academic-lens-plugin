@@ -3,9 +3,9 @@
     "academic-lens@ut.ee": {
       "updates": [
         {
-          "version": "1.3.0-alpha",
-          "update_link": "https://github.com/wprimett/academic-lens-zotero/releases/download/1.3.0-alpha/academic-lens.xpi",
-          "update_hash": "sha256:8b5b889e03450be0e99a09da4167c5b2f17b7fdfeac66f8c17b37779c2877099",
+          "version": "1.3.1-alpha",
+          "update_link": "https://github.com/wprimett/academic-lens-zotero/releases/download/1.3.1-alpha/academic-lens.xpi",
+          "update_hash": "sha256:fdbbf5919265d9de4007b74632a5cd4d3e0b77760f630d75fdb28f464d9793c2",
           "applications": {
             "zotero": {
               "strict_min_version": "6.999",

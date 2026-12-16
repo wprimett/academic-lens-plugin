@@ -1301,17 +1301,36 @@
   font-weight: 500 !important;
 }
 
-/* ── Expanded Saved Index Contents Panel ──────────────────────── */
+/* ── Two-Column Selected Sources & Index Contents Layout ──────── */
+
+.al-sources-columns {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  border-bottom: 1px solid var(--al-border-subtle, #2c2c34);
+  background-color: var(--al-bg-base, #18181c);
+  flex-shrink: 0;
+  width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.al-col-selected {
+  flex: 1 1 50%;
+  min-width: 0;
+  border-bottom: none !important;
+}
 
 .al-index-contents-panel {
   display: none;
+  flex: 1 1 50%;
+  min-width: 0;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 14px;
+  padding: 9px 14px 9px 10px;
   background-color: #1a1a21;
-  border-bottom: 1px solid #2c2c34;
-  flex-shrink: 0;
-  max-height: 215px;
+  border-left: 1px solid #2c2c34;
+  max-height: 225px;
   overflow: hidden;
   box-sizing: border-box;
 }
@@ -1364,6 +1383,15 @@
 
 .al-index-context-item:hover {
   background-color: #32323a;
+}
+
+.al-index-context-item.danger {
+  color: #e09191;
+}
+
+.al-index-context-item.danger:hover {
+  background-color: #3d282b;
+  color: #ffffff;
 }
 
 .al-index-context-item.disabled {
